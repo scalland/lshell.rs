@@ -11,8 +11,9 @@
 //!
 //! # Upstream decision order (check_secure), and what P6 covers
 //!
-//! 1. quoted-path extraction (`check_path`) — **out of scope**, lands with
-//!    P9 (path/regex rules, phase 4);
+//! 1. quoted-path extraction (`check_path`) — **landed with P9** (see the
+//!    "P9: path/home_path ACLs" section below): `path_violation` /
+//!    `verdict_with_paths`, injected-filesystem pure seam;
 //! 2. control-character scan of the raw line — **out of scope**: the P3
 //!    parser strips control characters in `clean_input` and rejects the
 //!    remaining non-printables, so an AST cannot observe them; the phase-4
@@ -107,6 +108,21 @@ pub enum Reason {
         /// The sudo subcommand that missed `sudo_commands`; `None` when
         /// `sudo -u user` was given no command at all (fail-closed).
         sudocmd: Option<String>,
+    },
+    /// A path token (or the current directory) missed the `path` ACL
+    /// (P9): upstream `warn_count("path", ...)` — always counted, strict
+    /// is not consulted (`sec.check_path`).
+    PathViolation {
+        /// The message payload upstream passed to `warn_count`: the raw
+        /// token when wildcard expansion yielded no candidates (fail
+        /// closed), otherwise the `_format_path_for_message`-formatted
+        /// candidate (or current directory) that missed the ACL.
+        path: String,
+        /// `true` when the denial came from the current-directory check:
+        /// upstream `check_path` then `os.chdir(conf["home_path"])` and
+        /// refreshes the prompt — the runner must reproduce that effect
+        /// (the home_path rule); the verdict itself only denies.
+        cwd_denied: bool,
     },
     /// The command missed the allow list (both the full command line and
     /// the bare command name were checked, upstream order).
@@ -441,6 +457,382 @@ pub fn check_line(
     strict: bool,
 ) -> Result<Verdict, crate::parser::ParseError> {
     crate::parser::parse(line).map(|ast| verdict_with_strict(&ast, policy, strict))
+}
+
+// ======================= P9: path/home_path ACLs (G3) =======================
+//
+// Upstream anchors (pinned 0.11.1, `eb1b1362`):
+//
+// * `lshell/engine/authorizer.py::_first_path_violation` — the canonical
+//   runtime path check: it runs AFTER the per-command allow-list/sudo
+//   loop, over the whole line, current-directory check last;
+// * `lshell/sec.py` — `check_path`, `_path_tokens_from_line`,
+//   `_looks_like_path_token`, `_grep_implicit_pattern_index` (the "regex
+//   rule": grep-family implicit PATTERN args are patterns, not paths),
+//   `expand_shell_wildcards` (filesystem expansion, fail-closed),
+//   `_is_path_allowed` / `_is_path_within_base` / `_specificity` (the
+//   canonical-prefix, most-specific-wins, ties-favor-deny ACL),
+//   `_format_path_for_message` (trailing-slash message quirk);
+// * `lshell/messages.py` — `forbidden_path`:
+//   `lshell: forbidden path: "{command}"`; `sec.warn_count` counts it
+//   regardless of strict.
+//
+// Fidelity seams (same philosophy as P6):
+//
+// 1. The verdict stays pure: wildcard/brace expansion and `os.path.isdir`
+//    live behind the injected [`PathFs`] closures. The phase-4 runner
+//    supplies the real `expand_shell_wildcards` equivalent; unit tests
+//    replay recorded original verdicts through deterministic closures.
+// 2. Token extraction runs over the AST (quotes already stripped by
+//    shlex, segments pre-split) instead of re-shlexing the raw line; the
+//    redirect target is re-inserted as an operand because upstream's
+//    shlex sees it in the raw token stream. Operators and a background
+//    `&` never look path-like, so the path-like set is unaffected.
+// 3. The current directory is an input (`current_dir`, already realpath'd
+//    by the caller); `None` skips the cwd check — upstream completion
+//    mode (`check_path(..., completion=1)`).
+// 4. `sec.check_secure`'s early quoted-literal scan (path check on
+//    existing quoted literals, before the forbidden scan) is NOT merged
+//    into `verdict`: that scan only fires on literals that also look
+//    path-like, a subset of the final whole-line scan below, so only the
+//    emission order relative to the forbidden scan differs — recorded as
+//    a coverage gap for D5.
+// 5. `Policy::regex_rules` (P11 interface field) has no upstream 0.11.1
+//    config source (resolve() leaves it empty, P5); port-side enforcement
+//    of arbitrary regex rules has no recorded upstream verdict to match,
+//    so it stays inert here — the "regex rule" this card ports is
+//    upstream's grep-pattern-aware path-token extraction. Flagged for
+//    the reviewer like `denied`.
+//
+// Behind the flag (D-T6): these are pure library functions; nothing in
+// the default build's runtime path calls them, and the runtime seam
+// (`check_line`) stays `#[cfg(feature = "cutover")]`. Merging this unit
+// changes no runtime behaviour until the CEO's cut-over.
+
+/// Upstream `_looks_like_path_token`: the path-like heuristic over one
+/// token (leading `/`, `.`, `~`; contains `/`, `\`, `*`, `?`, `[` or `]`).
+fn looks_like_path_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if token.starts_with('/') || token.starts_with('.') || token.starts_with('~') {
+        return true;
+    }
+    if token.contains('/') || token.contains('\\') {
+        return true;
+    }
+    token.contains(['*', '?', '[', ']'])
+}
+
+/// Upstream `_grep_implicit_pattern_index`: the index of grep's implicit
+/// PATTERN argument, or `None` when explicit pattern flags were used (or
+/// no positional pattern is left). This is the "regex rule": a grep
+/// pattern such as `\d{2}/[A-Za-z]{3}` or `--include=*.log` must never be
+/// interpreted as a path operand.
+fn grep_implicit_pattern_index(args: &[String]) -> Option<usize> {
+    let mut has_explicit = false;
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+
+        if token == "--" {
+            if !has_explicit && index + 1 < args.len() {
+                return Some(index + 1);
+            }
+            return None;
+        }
+
+        if token == "-e" || token == "--regexp" || token == "-f" || token == "--file" {
+            has_explicit = true;
+            index += 2;
+            continue;
+        }
+
+        if token.starts_with("--regexp=") || token.starts_with("--file=") {
+            has_explicit = true;
+            index += 1;
+            continue;
+        }
+
+        // Compact short forms like -ePATTERN / -fFILE (Python's `len > 2`
+        // counts characters, not bytes).
+        if token.chars().count() > 2
+            && token.starts_with('-')
+            && matches!(token.chars().nth(1), Some('e') | Some('f'))
+        {
+            has_explicit = true;
+            index += 1;
+            continue;
+        }
+
+        if token.starts_with('-') && token != "-" {
+            index += 1;
+            continue;
+        }
+
+        if !has_explicit {
+            return Some(index);
+        }
+        return None;
+    }
+
+    None
+}
+
+/// Upstream `_path_tokens_from_line`, over the parsed AST: per segment,
+/// skip `VAR=VALUE` prefixes; `cd` checks only its first operand (even
+/// without slashes); grep/egrep/fgrep/rgrep skip their implicit PATTERN
+/// arg; other operands contribute the path-like tokens; a lone command
+/// name contributes only when itself path-like (single-token/completion
+/// mode).
+pub fn path_tokens_from_ast(ast: &CommandAst) -> Vec<String> {
+    let mut path_tokens = Vec::new();
+    for segment in &ast.segments {
+        let tokens = &segment.command.tokens;
+        let mut index = 0;
+        while index < tokens.len() && is_assignment_word(&tokens[index]) {
+            index += 1;
+        }
+        if index >= tokens.len() {
+            continue;
+        }
+        let command = &tokens[index];
+        let args = &tokens[index + 1..];
+
+        if command == "cd" {
+            // `cd var` style operands are path targets even without slashes.
+            if let Some(target) = args.first() {
+                path_tokens.push(target.clone());
+            }
+            continue;
+        }
+
+        // Upstream's raw shlex sees a redirect target as an operand (a
+        // lone `ls > f` has operands); the AST holds the redirect
+        // separately (docs, fidelity seam 2). The operator itself never
+        // looks path-like.
+        let has_operands = !args.is_empty() || segment.command.redirect.is_some();
+
+        if has_operands {
+            let mut skip = None;
+            if matches!(command.as_str(), "grep" | "egrep" | "fgrep" | "rgrep") {
+                skip = grep_implicit_pattern_index(args);
+            }
+            for (idx, token) in args.iter().enumerate() {
+                if Some(idx) == skip {
+                    continue;
+                }
+                if looks_like_path_token(token) {
+                    path_tokens.push(token.clone());
+                }
+            }
+            if let Some(redirect) = &segment.command.redirect {
+                if looks_like_path_token(&redirect.target) {
+                    path_tokens.push(redirect.target.clone());
+                }
+            }
+            continue;
+        }
+
+        // Single token mode: only path-like names are path tokens.
+        if looks_like_path_token(command) {
+            path_tokens.push(command.clone());
+        }
+    }
+    path_tokens
+}
+
+/// Upstream `_is_path_within_base`: `os.path.commonpath([path, base]) ==
+/// base` — component-wise (a canonical prefix, never a string prefix);
+/// mixed absolute/relative raises `ValueError` upstream, ported as
+/// `false` ("different mount semantics: treat as not matching").
+fn is_path_within_base(path: &str, base: &str) -> bool {
+    let path_abs = path.starts_with('/');
+    let base_abs = base.starts_with('/');
+    if path_abs != base_abs {
+        return false;
+    }
+    let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let base_parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    path_parts
+        .iter()
+        .zip(base_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+        == base_parts.len()
+}
+
+/// Upstream `_specificity`: `normpath`'d path-segment count; `/` scores 0
+/// (roots arrive canonical from `resolve()`, so no `.`/`..` collapse is
+/// needed here; Python's `//`-preserving normpath edge scores 0 either
+/// way).
+fn path_specificity(path: &str) -> i64 {
+    if path == "/" {
+        return 0;
+    }
+    path.split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .count() as i64
+}
+
+/// Upstream `_is_path_allowed`: the ACL precedence core — the G3
+/// bypass-critical surface:
+///
+/// * empty allow-list ⇒ unrestricted unless a deny root matches;
+/// * otherwise the most specific matching allow wins and ties favor deny
+///   (`best_allow > best_deny`), preserving the historical expectation
+///   `['/'] - ['/var'] + ['/var/log']`: `/var/log` allowed, `/var` denied.
+pub fn is_path_allowed(
+    candidate: &str,
+    allowed_roots: &[std::path::PathBuf],
+    denied_roots: &[std::path::PathBuf],
+) -> bool {
+    let allowed: Vec<&str> = allowed_roots
+        .iter()
+        .map(|p| p.to_str().unwrap_or(""))
+        .collect();
+    let denied: Vec<&str> = denied_roots
+        .iter()
+        .map(|p| p.to_str().unwrap_or(""))
+        .collect();
+
+    let matching_allows: Vec<&&str> = allowed
+        .iter()
+        .filter(|root| is_path_within_base(candidate, root))
+        .collect();
+    let matching_denies: Vec<&&str> = denied
+        .iter()
+        .filter(|root| is_path_within_base(candidate, root))
+        .collect();
+
+    // Legacy behavior: empty allow-list means unrestricted unless denied.
+    if allowed.is_empty() {
+        return matching_denies.is_empty();
+    }
+    if matching_allows.is_empty() {
+        return false;
+    }
+
+    let best_allow = matching_allows
+        .iter()
+        .map(|root| path_specificity(root))
+        .max()
+        .unwrap_or(0);
+    let best_deny = if matching_denies.is_empty() {
+        -1
+    } else {
+        matching_denies
+            .iter()
+            .map(|root| path_specificity(root))
+            .max()
+            .unwrap_or(-1)
+    };
+
+    best_allow > best_deny
+}
+
+/// The filesystem probes the path verdict cannot make purely (docs,
+/// fidelity seam 1).
+pub struct PathFs<'a> {
+    /// Upstream `expand_shell_wildcards`: one token → the candidate
+    /// filesystem paths it expands to (expanduser/expandvars, brace
+    /// expansion, recursive glob, each match realpath'd, deduped,
+    /// unsorted). An **empty** Vec is upstream's fail-closed signal —
+    /// malformed token (e.g. a NUL byte), unescaped extglob, failed brace
+    /// expansion, or fan-out over `MAX_WILDCARD_MATCHES` — and the
+    /// verdict then denies on the raw token itself.
+    pub expand: &'a dyn Fn(&str) -> Vec<String>,
+    /// Upstream `_format_path_for_message`'s `os.path.isdir` probe.
+    pub is_dir: &'a dyn Fn(&str) -> bool,
+}
+
+/// `lshell: forbidden path: "{path}"` (messages.py `forbidden_path`; the
+/// `{command}` slot carries the token/candidate/cwd payload).
+fn forbidden_path_message(path: &str) -> String {
+    format!("lshell: forbidden path: \"{}\"", path)
+}
+
+fn path_denial(payload: String, cwd_denied: bool) -> Verdict {
+    let message = forbidden_path_message(&payload);
+    Verdict {
+        allow: false,
+        message: Some(message.clone()),
+        reason: Some(Reason::PathViolation {
+            path: payload,
+            cwd_denied,
+        }),
+        warning: Some(Warning::Counted(message)),
+    }
+}
+
+/// Upstream `_format_path_for_message`: existing directories carry the
+/// historical trailing slash in the message payload.
+fn format_path_for_message(path: &str, fs: &PathFs) -> String {
+    if (fs.is_dir)(path) && !path.ends_with('/') {
+        format!("{}/", path)
+    } else {
+        path.to_string()
+    }
+}
+
+/// The P9 enforcement, upstream `_first_path_violation` order: every path
+/// token first (in line order), then the current directory. `None` when
+/// every token expands to ACL-allowed candidates and `current_dir`
+/// (already realpath'd by the caller; `None` skips the cwd check —
+/// upstream completion mode) passes.
+pub fn path_violation(
+    ast: &CommandAst,
+    policy: &Policy,
+    fs: &PathFs,
+    current_dir: Option<&str>,
+) -> Option<Verdict> {
+    for token in path_tokens_from_ast(ast) {
+        let candidates = (fs.expand)(&token);
+        if candidates.is_empty() {
+            // Fail closed on the raw token (upstream: no candidates ⇒
+            // `warn_count("path", item)`).
+            return Some(path_denial(token, false));
+        }
+        for candidate in &candidates {
+            if !is_path_allowed(candidate, &policy.path.allowed, &policy.path.denied) {
+                let payload = format_path_for_message(candidate, fs);
+                return Some(path_denial(payload, false));
+            }
+        }
+    }
+
+    if let Some(dir) = current_dir {
+        if !is_path_allowed(dir, &policy.path.allowed, &policy.path.denied) {
+            let payload = format_path_for_message(dir, fs);
+            // Upstream then chdirs to `conf["home_path"]` (the home_path
+            // rule) and refreshes the prompt — the runner's effect,
+            // flagged for it via `cwd_denied`.
+            return Some(path_denial(payload, true));
+        }
+    }
+
+    None
+}
+
+/// Full verdict with the P9 path/home_path enforcement, upstream
+/// `engine/authorizer.py::authorize` order: the list/sudo verdict first
+/// (an allow-list miss returns before any path check), then the
+/// whole-line path scan. Pure: the filesystem enters only via [`PathFs`].
+pub fn verdict_with_paths(
+    ast: &CommandAst,
+    policy: &Policy,
+    strict: bool,
+    fs: &PathFs,
+    current_dir: Option<&str>,
+) -> Verdict {
+    let base = verdict_with_strict(ast, policy, strict);
+    if !base.allow {
+        return base;
+    }
+    match path_violation(ast, policy, fs, current_dir) {
+        Some(denied) => denied,
+        None => base,
+    }
 }
 
 #[cfg(test)]
@@ -866,5 +1258,532 @@ mod bench {
             elapsed.as_nanos() as f64 / N as f64,
             allow
         );
+    }
+
+    /// P9 benchmark (ignored; run with `cargo test --release
+    /// bench_path_verdict_throughput -- --nocapture`): throughput of the
+    /// full path-aware verdict (list rules + path-token extraction +
+    /// ACL) over a representative line. Pair with the Python-side
+    /// timing (`sec._path_tokens_from_line` + `sec._is_path_allowed`)
+    /// recorded in the card's benchmark-noted gate.
+    #[test]
+    #[ignore]
+    fn bench_path_verdict_throughput() {
+        let policy = Policy {
+            allowed: vec!["ls".into()],
+            path: crate::config::resolve::PathRules {
+                allowed: vec![std::path::PathBuf::from("/tmp")],
+                denied: vec![],
+                home_path: std::path::PathBuf::from("/home/u"),
+            },
+            ..Policy::default()
+        };
+        let tree = parser::parse("ls /tmp/file").unwrap();
+        let fs = PathFs {
+            expand: &|token: &str| vec![token.to_string()],
+            is_dir: &|_: &str| false,
+        };
+        const N: u32 = 200_000;
+        let start = std::time::Instant::now();
+        let mut allow = 0usize;
+        for _ in 0..N {
+            if verdict_with_paths(&tree, &policy, false, &fs, Some("/tmp")).allow {
+                allow += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "verdict_with_paths: {} calls in {:.3} s ({:.1} ns/call, allow={})",
+            N,
+            elapsed.as_secs_f64(),
+            elapsed.as_nanos() as f64 / N as f64,
+            allow
+        );
+    }
+}
+
+// ================= P9 seeded parity tests (replay of recorded cells) ========
+//
+// Every assertion below is a cell of the matrix recorded against the
+// pinned Python original (`orig/lshell` @ 0.11.1, `eb1b1362`) on this
+// host (D-T5): `sec._is_path_allowed` / `sec._path_tokens_from_line`
+// ran directly (groups A/T), and `sec.check_path` ran over tempdir
+// fixtures with stderr + `log.critical` capture (group E). The E cells
+// replay here through a [`RecordedFs`] preloaded with the recorded
+// expansions/isdir answers, so a divergence in the ported logic fails
+// loudly. The recorder is reproducible from the card's parity-gate
+// evidence.
+
+#[cfg(test)]
+mod p9_path_tests {
+    use super::*;
+    use crate::config::resolve::{PathRules, Policy};
+    use crate::parser::{self, Command, Segment};
+
+    /// Type aliases keeping the recorded-FS helpers under clippy's
+    /// `type_complexity` threshold.
+    type ExpandBox = Box<dyn Fn(&str) -> Vec<String>>;
+    type IsDirBox = Box<dyn Fn(&str) -> bool>;
+
+    /// A deterministic [`PathFs`] preloaded with recorded upstream
+    /// answers: `expand` returns the recorded candidate list for a token
+    /// (or the token itself — upstream: no glob match ⇒ realpath =
+    /// pattern; `fail_closed` tokens return the empty list — upstream's
+    /// malformed-token signal), `is_dir` the recorded existing-directory
+    /// set.
+    struct RecordedFs {
+        expand: ExpandBox,
+        is_dir: IsDirBox,
+    }
+
+    impl RecordedFs {
+        fn new(
+            expansions: Vec<(&'static str, Vec<String>)>,
+            fail_closed: Vec<&'static str>,
+            dirs: Vec<&'static str>,
+        ) -> RecordedFs {
+            RecordedFs {
+                expand: Box::new(move |token: &str| {
+                    if fail_closed.contains(&token) {
+                        return Vec::new();
+                    }
+                    match expansions.iter().find(|(k, _)| *k == token) {
+                        Some((_, candidates)) => candidates.clone(),
+                        None => vec![token.to_string()],
+                    }
+                }),
+                is_dir: Box::new(move |path: &str| dirs.contains(&path)),
+            }
+        }
+
+        fn fs(&self) -> PathFs<'_> {
+            PathFs {
+                expand: &self.expand,
+                is_dir: &self.is_dir,
+            }
+        }
+    }
+
+    fn rules(allow: &[&str], deny: &[&str]) -> PathRules {
+        PathRules {
+            allowed: allow.iter().map(|s| std::path::PathBuf::from(*s)).collect(),
+            denied: deny.iter().map(|s| std::path::PathBuf::from(*s)).collect(),
+            home_path: std::path::PathBuf::from("/T/home"),
+        }
+    }
+
+    fn policy_with_paths(allowed: &[&str], allow: &[&str], deny: &[&str]) -> Policy {
+        Policy {
+            allowed: allowed.iter().map(|s| s.to_string()).collect(),
+            path: rules(allow, deny),
+            ..Policy::default()
+        }
+    }
+
+    fn ast(line: &str) -> CommandAst {
+        parser::parse(line).unwrap_or_else(|e| panic!("parse failed for {line:?}: {e}"))
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|t| t.to_string()).collect()
+    }
+
+    // ---- Group A: _is_path_allowed matrix (recorded: pure upstream) ----
+
+    #[test]
+    fn a_is_path_allowed_recorded_matrix() {
+        use std::path::PathBuf;
+        type ACase<'a> = (&'a str, &'a str, Vec<PathBuf>, Vec<PathBuf>, bool);
+        let one = |v: &str| vec![PathBuf::from(v)];
+        // id | candidate | allow | deny | recorded original verdict
+        let cases: Vec<ACase> = vec![
+            (
+                "A1",
+                "/tmp",
+                vec![PathBuf::from("/home"), PathBuf::from("/var")],
+                vec![],
+                false,
+            ),
+            ("A2", "/var/log/x", vec![], one("/var"), false),
+            ("A3", "/home/x", vec![], one("/var"), true),
+            ("A4", "/", one("/"), one("/var"), true),
+            ("A5", "/var", one("/"), one("/var"), false),
+            (
+                "A6",
+                "/var/log",
+                vec![PathBuf::from("/"), PathBuf::from("/var/log")],
+                one("/var"),
+                true,
+            ),
+            ("A7", "/tmp/allow-evil", one("/tmp/allow"), vec![], false),
+            ("A8", "/var/log", one("/var/log"), one("/var/log"), false),
+            ("A9", "/var/log/x", one("/"), one("/var/lib"), true),
+        ];
+        for (id, candidate, allow, deny, expected) in cases {
+            assert_eq!(
+                is_path_allowed(candidate, &allow, &deny),
+                expected,
+                "{id}: recorded original verdict mismatch"
+            );
+        }
+    }
+
+    // ---- Group T: _path_tokens_from_line matrix (recorded: pure upstream) ----
+
+    #[test]
+    fn t_path_tokens_recorded_matrix() {
+        let cases: Vec<(&str, &str, Vec<&str>)> = vec![
+            ("T1", "cd /tmp", vec!["/tmp"]),
+            ("T2", "cd var", vec!["var"]),
+            ("T3", "ls /etc/passwd", vec!["/etc/passwd"]),
+            ("T4", "ls", vec![]),
+            ("T5", "/tmp", vec!["/tmp"]),
+            ("T6", "grep -P '\\d{2}/[A-Za-z]{3}' /T/f", vec!["/T/f"]),
+            ("T7", "grep pat /T/f", vec!["/T/f"]),
+            ("T8", "A=1 ls /tmp", vec!["/tmp"]),
+            ("T9", "ls a b c", vec![]),
+            ("T10", "echo ~", vec!["~"]),
+            (
+                "T11",
+                "grep --include=*.log pattern dir/",
+                vec!["--include=*.log", "dir/"],
+            ),
+            ("T12", "cd /a /b", vec!["/a"]),
+            ("T13", "ls .hidden", vec![".hidden"]),
+            ("T14", "grep -e PAT -f FILE /T/f", vec!["/T/f"]),
+            ("T15", "grep -- --weird /T/f", vec!["/T/f"]),
+            ("T16", "ls > /T/out", vec!["/T/out"]),
+            ("T17", "echo plain", vec![]),
+            ("T18", "ls /T/*.log", vec!["/T/*.log"]),
+            ("T19", "cd", vec![]),
+            ("T20", "A=1 sudo ls /tmp", vec!["/tmp"]),
+        ];
+        for (id, line, expected) in cases {
+            let tokens = path_tokens_from_ast(&ast(line));
+            assert_eq!(
+                tokens,
+                s(&expected),
+                "{id}: recorded original token list mismatch for {line:?}"
+            );
+        }
+    }
+
+    // ---- Group E: check_path end-to-end (recorded: tempdir fixtures) ----
+    //
+    // Virtual tree: /T/allowed (dir), /T/blocked (dir), /T/home.
+    // Recorded counter facts: every denial is a counted warn_count
+    // ("path") (strict-irrelevant); at warning_counter 5 the stderr line
+    // is 'lshell: warning: 4 violations remaining ...'.
+
+    #[test]
+    fn e1_cd_outside_allow_denied_with_dir_trailing_slash() {
+        // E1 recorded: ret=1 delta=1 primary='.../blocked/'
+        let p = policy_with_paths(&["cd"], &["/T/allowed", "/home"], &[]);
+        let rec = RecordedFs::new(vec![("/T/blocked", s(&["/T/blocked"]))], vec![], vec!["/T/blocked"]);
+        let v = path_violation(&ast("cd /T/blocked"), &p, &rec.fs(), Some("/T/allowed"))
+            .expect("E1: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/blocked/\"")
+        );
+        assert_eq!(
+            v.reason,
+            Some(Reason::PathViolation {
+                path: "/T/blocked/".into(),
+                cwd_denied: false,
+            })
+        );
+        // Recorded counter effect: 5 -> 4, '4 violations remaining'.
+        let effect = apply_warning(5, v.warning.as_ref().unwrap());
+        assert_eq!(effect.counter, 4);
+        assert_eq!(
+            effect.messages[1],
+            "lshell: warning: 4 violations remaining before session termination"
+        );
+    }
+
+    #[test]
+    fn e2_allowed_cd_passes() {
+        // E2 recorded: ret=0 delta=0, no messages.
+        let p = policy_with_paths(&["cd"], &["/T", "/home"], &[]);
+        let rec = RecordedFs::new(vec![("/T/allowed", s(&["/T/allowed"]))], vec![], vec!["/T/allowed"]);
+        assert!(
+            path_violation(&ast("cd /T/allowed"), &p, &rec.fs(), Some("/T/allowed")).is_none()
+        );
+    }
+
+    #[test]
+    fn e3_sibling_prefix_bypass_denied() {
+        // E3 recorded: ret=1 payload '.../blockedx' (no trailing slash:
+        // not an existing dir) — canonical prefix, not substring.
+        let p = policy_with_paths(&["ls"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(vec![("/T/blockedx", s(&["/T/blockedx"]))], vec![], vec!["/T/allowed"]);
+        let v = path_violation(&ast("ls /T/blockedx"), &p, &rec.fs(), Some("/T/allowed"))
+            .expect("E3: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/blockedx\"")
+        );
+    }
+
+    #[test]
+    fn e4_glob_validates_every_match() {
+        // E4 recorded: ret=1 payload '.../blocked/' — the first denied
+        // candidate in expansion order wins.
+        let p = policy_with_paths(&["ls"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(
+            vec![("/T/*", s(&["/T/allowed", "/T/blocked"]))],
+            vec![],
+            vec!["/T/allowed", "/T/blocked"],
+        );
+        let v = path_violation(&ast("ls /T/*"), &p, &rec.fs(), Some("/T/allowed"))
+            .expect("E4: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/blocked/\"")
+        );
+    }
+
+    #[test]
+    fn e5_grep_regex_argument_is_pattern_not_path() {
+        // E5 recorded: ret=0 — the -P pattern (full of regex metachars)
+        // is never path-checked; the log file is inside the allow.
+        let p = policy_with_paths(&["grep"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(
+            vec![("/T/allowed/f", s(&["/T/allowed/f"]))],
+            vec![],
+            vec!["/T/allowed"],
+        );
+        let line = r"grep -P '\[\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}\s+(?:-|\+)\d{4}\].+UID=[\w.]+' /T/allowed/f";
+        assert!(path_violation(&ast(line), &p, &rec.fs(), None).is_none());
+    }
+
+    #[test]
+    fn e6_cwd_denied_flagged_for_home_reset() {
+        // E6 recorded: ret=1 delta=1 payload '.../blocked/', then
+        // os.chdir(conf["home_path"]) — the home_path rule.
+        let p = policy_with_paths(&["echo"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(vec![], vec![], vec!["/T/blocked"]);
+        let v = path_violation(&ast("echo hi"), &p, &rec.fs(), Some("/T/blocked"))
+            .expect("E6: recorded cwd denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/blocked/\"")
+        );
+        assert_eq!(
+            v.reason,
+            Some(Reason::PathViolation {
+                path: "/T/blocked/".into(),
+                cwd_denied: true,
+            })
+        );
+        // The runner's home_path rule: reset to policy.path.home_path.
+        assert_eq!(p.path.home_path, std::path::PathBuf::from("/T/home"));
+    }
+
+    #[test]
+    fn e7_brace_expansion_any_branch_denied() {
+        // E7 recorded: ret=1 payload '.../blocked/'.
+        let p = policy_with_paths(&["ls"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(
+            vec![("/T/{allowed,blocked}", s(&["/T/allowed", "/T/blocked"]))],
+            vec![],
+            vec!["/T/allowed", "/T/blocked"],
+        );
+        let v =
+            path_violation(&ast("ls /T/{allowed,blocked}"), &p, &rec.fs(), Some("/T/allowed"))
+                .expect("E7: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/blocked/\"")
+        );
+    }
+
+    #[test]
+    fn e8_pipe_split_token_fail_closed_payload() {
+        // E8 recorded: ret=1 payload '.../@(allowed' — upstream shlex
+        // splits the operand at '|' and the first fragment is denied;
+        // the port's parser splits identically (token list verified).
+        let p = policy_with_paths(&["ls"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(
+            vec![("/T/@(allowed", s(&["/T/@(allowed"]))],
+            vec![],
+            vec!["/T/allowed"],
+        );
+        let v =
+            path_violation(&ast("ls /T/@(allowed|blocked)"), &p, &rec.fs(), Some("/T/allowed"))
+                .expect("E8: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/@(allowed\"")
+        );
+    }
+
+    #[test]
+    fn e9_nul_byte_fail_closes_on_raw_token() {
+        // E9/E14 recorded: ret=1, payload the raw NUL-bearing token, no
+        // crash. The P3 parser strips NUL (clean_input), so the pure AST
+        // verdict cannot observe it — the recorded fail-closed cell
+        // replays through a hand-built AST carrying the raw token (the
+        // phase-4 executor's raw-line re-check is the runtime home of
+        // this rule; recorded as a parity gap on the AST seam).
+        let p = policy_with_paths(&["ls"], &["/tmp"], &[]);
+        let hand = CommandAst {
+            segments: vec![Segment {
+                command: Command {
+                    tokens: vec!["ls".into(), "/tmp/\u{0}crash".into()],
+                    redirect: None,
+                    background: false,
+                },
+                operator: None,
+            }],
+            trailing_semicolon: false,
+        };
+        let rec = RecordedFs::new(vec![], vec!["/tmp/\u{0}crash"], vec!["/tmp"]);
+        let v = path_violation(&hand, &p, &rec.fs(), None).expect("E9: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/tmp/\u{0}crash\"")
+        );
+    }
+
+    #[test]
+    fn e10_e11_single_token_completion_mode() {
+        // E10 recorded: ret=0 (/var/log under allow /home|/var);
+        // E11 recorded: ret=1 (denied under allow /home|/tmp).
+        let rec = RecordedFs::new(vec![("/var/log", s(&["/var/log"]))], vec![], vec![]);
+        let allowed = policy_with_paths(&[], &["/home", "/var"], &[]);
+        assert!(path_violation(&ast("/var/log"), &allowed, &rec.fs(), None).is_none());
+        let denied = policy_with_paths(&[], &["/home", "/tmp"], &[]);
+        let v = path_violation(&ast("/var/log"), &denied, &rec.fs(), None)
+            .expect("E11: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/var/log\"")
+        );
+    }
+
+    #[test]
+    fn e12_cwd_denied_message_trailing_slash() {
+        // E12 recorded: ret=1 delta=1 payload '.../blocked/' (cwd check).
+        let p = policy_with_paths(&["echo"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(vec![], vec![], vec!["/T/blocked"]);
+        let v = path_violation(&ast("echo hi"), &p, &rec.fs(), Some("/T/blocked"))
+            .expect("E12: recorded cwd denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/blocked/\"")
+        );
+        assert!(matches!(
+            v.reason,
+            Some(Reason::PathViolation { cwd_denied: true, .. })
+        ));
+    }
+
+    #[test]
+    fn e14_fail_closed_raw_token_non_completion() {
+        // E14 recorded: ret=1 delta=1, counted, payload raw token.
+        let p = policy_with_paths(&["ls"], &["/tmp"], &[]);
+        let hand = CommandAst {
+            segments: vec![Segment {
+                command: Command {
+                    tokens: vec!["ls".into(), "/tmp/\u{0}crash".into()],
+                    redirect: None,
+                    background: false,
+                },
+                operator: None,
+            }],
+            trailing_semicolon: false,
+        };
+        let rec = RecordedFs::new(vec![], vec!["/tmp/\u{0}crash"], vec![]);
+        let v =
+            path_violation(&hand, &p, &rec.fs(), Some("/tmp")).expect("E14: recorded denial");
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/tmp/\u{0}crash\"")
+        );
+        assert_eq!(v.warning, Some(Warning::Counted(v.message.clone().unwrap())));
+    }
+
+    // ---- Order + integration (upstream engine/authorizer.py::authorize) ----
+
+    #[test]
+    fn allow_list_miss_returns_before_path_check() {
+        // Upstream authorize(): the per-command loop (unknown syntax)
+        // returns before the whole-line path scan.
+        let p = policy_with_paths(&["ls"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(vec![], vec![], vec![]);
+        let v = verdict_with_paths(&ast("rm /T/blocked"), &p, false, &rec.fs(), None);
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: unknown syntax: rm /T/blocked")
+        );
+        assert!(matches!(v.reason, Some(Reason::CommandNotAllowed { .. })));
+    }
+
+    #[test]
+    fn allowed_command_with_denied_path_is_path_denial() {
+        let p = policy_with_paths(&["ls"], &["/T/allowed"], &[]);
+        let rec = RecordedFs::new(vec![("/T/blocked", s(&["/T/blocked"]))], vec![], vec!["/T/blocked"]);
+        let v = verdict_with_paths(&ast("ls /T/blocked"), &p, false, &rec.fs(), None);
+        assert!(!v.allow);
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden path: \"/T/blocked/\"")
+        );
+        assert!(matches!(
+            v.reason,
+            Some(Reason::PathViolation { cwd_denied: false, .. })
+        ));
+    }
+
+    #[test]
+    fn forbidden_scan_still_wins_over_path_denial() {
+        // P6 order preserved: the forbidden list runs before segments
+        // and the path scan (upstream check_forbidden_chars precedes the
+        // final _first_path_violation).
+        let mut p = policy_with_paths(&["ls"], &["/T/allowed"], &[]);
+        p.forbidden = vec!["/T".into()];
+        let rec = RecordedFs::new(vec![], vec![], vec![]);
+        let v = verdict_with_paths(&ast("ls /T/blocked"), &p, false, &rec.fs(), None);
+        assert_eq!(
+            v.message.as_deref(),
+            Some("lshell: forbidden character: \"/T\"")
+        );
+    }
+
+    /// Zero-panic sweep over the P9 surface: no policy/token shape may
+    /// panic the pure path verdict.
+    #[test]
+    fn p9_zero_panics_on_edge_inputs() {
+        let policies = vec![
+            Policy::default(),
+            policy_with_paths(&[], &[], &[]),
+            policy_with_paths(&[""], &[""], &[""]),
+            policy_with_paths(&["ls"], &["/"], &["/"]),
+        ];
+        let lines = [
+            "cd",
+            "cd /",
+            "cd //",
+            "ls",
+            "ls /",
+            "ls ''",
+            "grep",
+            "grep -e",
+            "grep -- ",
+            "grep -f",
+            "ls > /tmp/f",
+            "ls >> /tmp/f",
+        ];
+        for p in &policies {
+            for line in &lines {
+                if let Ok(a) = parser::parse(line) {
+                    let rec = RecordedFs::new(vec![], vec![], vec![]);
+                    let _ = path_violation(&a, p, &rec.fs(), Some("/"));
+                    let _ = verdict_with_paths(&a, p, true, &rec.fs(), None);
+                }
+            }
+        }
     }
 }
