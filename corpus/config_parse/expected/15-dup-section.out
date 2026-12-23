@@ -1,0 +1,2 @@
+ERR	DuplicateSection
+M	While reading from '15-dup-section.conf' [line  2]: section 'global' already exists

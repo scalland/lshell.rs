@@ -1,0 +1,2 @@
+ERR	Parsing
+M	Source contains parsing errors: '18-bad-line.conf'\n\t[line  2]: 'badline here\\n'

@@ -1,0 +1,2 @@
+ERR	DuplicateOption
+M	While reading from '14-dup-option.conf' [line  3]: option 'a' in section 'global' already exists

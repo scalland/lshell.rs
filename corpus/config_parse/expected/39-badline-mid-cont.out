@@ -1,0 +1,2 @@
+ERR	Parsing
+M	Source contains parsing errors: '39-badline-mid-cont.conf'\n\t[line  3]: 'bad\\n'
