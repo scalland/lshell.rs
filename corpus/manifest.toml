@@ -40,3 +40,31 @@ authority = "upstream pyproject.toml: license = { text = \"GPL-3.0-or-later\" }"
 # gap is stated explicitly in the delivery report.
 modules = ["hardeninit", "systemsetup"]
 reason = "root-only host-setup modules; out of runtime scope; replay infeasible; parity claim excludes them"
+
+[journeys]
+# R1b: pexpect-driven PM journeys recorded against the pinned Python original
+# (D-T5). The upstream oracle suite (R1a) was green before recording; the
+# recorder re-verifies the pin (tag 0.11.1 / eb1b136) and refuses a mismatch.
+record_script = "corpus/record_journeys.py"
+cases_dir = "corpus/cases/journeys"
+config = "corpus/cases/journeys/lshell-journeys.conf"
+recorded_at = "2026-12-23"
+python_version = "3.12.3"
+oracle = "upstream pytest suite green (R1a) before recording"
+# Each journey stores three data files: <id>.session.json (inputs / replay
+# contract), <id>.out (exact recorded PTY transcript, raw bytes incl. CR/LF
+# and prompt), <id>.exit (child exit status after session end).
+journeys = [
+    "journey-01-login-prompt",
+    "journey-02-blocked-command",
+    "journey-03-path-denial",
+    "journey-04-limits",
+    "journey-05-exit",
+]
+# Coverage: local-mode sessions only — login/prompt, forbidden command in
+# strict mode, forbidden path (/root), warning-counter termination (exit 1),
+# clean exit (exit 0). Prompts pin the recording host user (getuser) and a
+# fresh temp HOME as cwd. Known gaps: SSH remote mode, overssh/scp/sftp,
+# timer expiry, aliases, completion, script mode, env_vars, containment
+# session limits — none are journey-representative for phase 3 and are
+# deferred to the phase-5 parity replay harness scope.
