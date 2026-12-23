@@ -1,0 +1,32 @@
+{
+  "name": "env_session_id_fallback",
+  "description": "Empty conf session_id falls back to the LSHELL_SESSION_ID env var (set by cli.py at startup).",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell command authorization decision",
+    "session_id": "",
+    "source_ip": "127.0.0.1",
+    "user_name": "ceo",
+    "level": null,
+    "allowed": true,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "command_authorization",
+    "event_outcome": "success",
+    "event_reason": "ok",
+    "process_command_line": "id",
+    "security_allowed": true
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.action\": \"command_authorization\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"success\", \"event.reason\": \"ok\", \"event.type\": [\"access\"], \"log.level\": \"info\", \"lshell.security.allowed\": true, \"message\": \"lshell command authorization decision\", \"process.command_line\": \"id\", \"session.id\": \"env-session-9\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"ceo\"}",
+  "env": {
+    "set": {
+      "LSHELL_SESSION_ID": "env-session-9"
+    }
+  }
+}

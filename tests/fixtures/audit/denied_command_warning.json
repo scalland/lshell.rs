@@ -1,0 +1,27 @@
+{
+  "name": "denied_command_warning",
+  "description": "Command authorization deny: level warning derived from allowed=false.",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell command authorization decision",
+    "session_id": "s-42",
+    "source_ip": "127.0.0.1",
+    "user_name": "ceo",
+    "level": null,
+    "allowed": false,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "command_authorization",
+    "event_outcome": "failure",
+    "event_reason": "path not permitted",
+    "process_command_line": "rm -rf /",
+    "security_allowed": false
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.action\": \"command_authorization\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"failure\", \"event.reason\": \"path not permitted\", \"event.type\": [\"access\"], \"log.level\": \"warning\", \"lshell.security.allowed\": false, \"message\": \"lshell command authorization decision\", \"process.command_line\": \"rm -rf /\", \"session.id\": \"s-42\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"ceo\"}"
+}
