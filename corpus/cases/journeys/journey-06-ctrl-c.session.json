@@ -1,0 +1,34 @@
+{
+  "id": "journey-06-ctrl-c",
+  "description": "Ctrl-C: at the prompt, SIGINT interrupts the pending input; the shell survives \u2014 upstream cmdloop catches KeyboardInterrupt, writes a newline and re-prompts (the same prompt bytes). A subsequent allowed command then runs normally and 'exit' ends the session cleanly.",
+  "config": "lshell-journeys.conf",
+  "cli_args": [],
+  "steps": [
+    {
+      "raw": "\u0003",
+      "expect": "prompt"
+    },
+    {
+      "send": "echo ctrl-c-alive",
+      "expect": "prompt"
+    },
+    {
+      "send": "exit",
+      "expect": "eof"
+    }
+  ],
+  "spawn": {
+    "argv": [
+      "<python 3.12.3>",
+      "orig/lshell/bin/lshell",
+      "--config",
+      "<corpus/cases/journeys/lshell-journeys.conf>"
+    ],
+    "cwd": "<fresh temp dir; also exported as HOME>",
+    "env_notes": "SSH_*/SSH_ORIGINAL_COMMAND/LSHELL_ARGS/LSHELL_SESSION_ID/LPS1 removed"
+  },
+  "timeout": 10,
+  "expect_after_spawn": "<user>:~\\$  (prompt; regex, not literal)",
+  "transcript": "journey-06-ctrl-c.out",
+  "exit_status": "journey-06-ctrl-c.exit"
+}

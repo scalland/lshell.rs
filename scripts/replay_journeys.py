@@ -89,7 +89,12 @@ def replay_case(case, binary, prompt_re, prompt_bytes):
             transcript += child.before or b""
             transcript += prompt_bytes
             for step in case.get("steps", []):
-                child.sendline(step["send"].encode())
+                if "raw" in step:
+                    # Raw bytes (e.g. ^C for the Ctrl-C journey): sent
+                    # verbatim, no appended newline.
+                    child.send(step["raw"].encode("latin-1"))
+                else:
+                    child.sendline(step["send"].encode())
                 if step.get("expect", "prompt") == "eof":
                     child.expect(pexpect.EOF)
                     transcript += child.before or b""

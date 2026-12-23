@@ -32,13 +32,22 @@
 //!    (`executor::exec_cmd`);
 //! 4. denials emit the exact upstream messages and decrement the session
 //!    `warning_counter` via [`authorizer::apply_warning`]; below zero the
-//!    session terminates with exit 1.
+//!    session terminates with exit 1;
+//! 5. Ctrl-C (SIGINT) at the prompt: the handler latches the interrupt,
+//!    the pending read surfaces it, and the loop writes `\n` and re-prompts
+//!    — upstream `cmdloop`'s `except KeyboardInterrupt` branch (journey-06
+//!    exercises this byte-for-byte).
 //!
 //! # Recorded scope gaps (parity coverage notes)
 //!
 //! * `check_forbidden_chars` raw-line scan, `$(...)`/backquote recursion
 //!   and `run_overssh` (SSH_CLIENT remote execution) are not ported here
 //!   (the parser/authorizer cards record the same gaps);
+//! * Ctrl-C while an external command is running is not replayed here:
+//!   the port's handler is process-wide (the exec'd child resets it to
+//!   default, so the child dies on SIGINT as upstream's does), but the
+//!   Python side's KeyboardInterrupt-during-subprocess behaviour has no
+//!   recorded case;
 //! * multi-segment lines are authorized as a whole and executed as one
 //!   `bash -c` line — no per-segment `&&`/`||` short-circuit or pipeline
 //!   authorization (upstream engine `execute`); `&` background runs in the
@@ -55,6 +64,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::process;
 
@@ -314,6 +324,9 @@ struct Session {
     ctx: Context,
     /// `self.retcode` — last command's exit status (`$?` surface).
     retcode: i32,
+    /// True when the session turned the tty's ECHO off and echoes input
+    /// bytes itself (readline parity; see `disable_tty_echo`/`read_line`).
+    tty_echo: bool,
 }
 
 impl Session {
@@ -365,6 +378,7 @@ impl Session {
             host: hostname(),
             ctx,
             retcode: 0,
+            tty_echo: false,
         }
     }
 
@@ -473,6 +487,17 @@ impl Session {
         let line = match self.read_line(&prompt) {
             LineRead::Line(l) => l,
             LineRead::Eof => "EOF".to_string(),
+            LineRead::Interrupted => {
+                // Upstream cmdloop's `except KeyboardInterrupt` branch:
+                // `self.stdout.write("\n")` (the tty's OPOST turns it
+                // into CRLF), then `continue` — re-prompt with the same
+                // promptprint; the session lives.
+                let stdout = io::stdout();
+                let mut locked = stdout.lock();
+                let _ = writeln!(locked);
+                drop(locked);
+                return Action::Continue;
+            }
         };
         if line != "EOF" && !line.trim().is_empty() {
             // readline semantics: the accepted line joins the history.
@@ -547,7 +572,9 @@ impl Session {
 
     /// Read one line, cooked mode (upstream `input(prompt)` + the
     /// terminal's own echo): the prompt goes to stdout, the line comes
-    /// from stdin; an empty read is EOF (Ctrl-D / end-of-input).
+    /// from stdin; an empty read is EOF (Ctrl-D / end-of-input), and a
+    /// SIGINT-during-read surfaces as [`LineRead::Interrupted`] (the
+    /// upstream KeyboardInterrupt branch).
     ///
     /// Recorded deviation: the card names rustyline, but its raw-mode
     /// rendering (bracketed-paste/sync-output escapes, line-clear and
@@ -555,25 +582,65 @@ impl Session {
     /// — the corpus was recorded through the upstream cooked-mode echo.
     /// Byte parity wins; the rustyline seam stays available for the
     /// robustness card if the CEO accepts escape-sequence drift.
+    ///
+    /// The read is a raw `read(2)` loop (not `std::io::Read`, which
+    /// retries EINTR internally): the interrupt must reach the loop so
+    /// the Ctrl-C branch can fire.
     fn read_line(&mut self, prompt: &str) -> LineRead {
         let stdout = io::stdout();
         let mut locked = stdout.lock();
         let _ = write!(locked, "{prompt}");
         let _ = locked.flush();
         drop(locked);
-        let mut input = String::new();
-        match io::stdin().read_line(&mut input) {
-            Ok(0) => LineRead::Eof,
-            Ok(_) => {
-                if input.ends_with('\n') {
-                    input.pop();
-                    if input.ends_with('\r') {
-                        input.pop();
+
+        SIGINT_RECEIVED.store(false, Ordering::SeqCst);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            // SAFETY: fd 0 is this process's stdin; `byte` is a local
+            // one-byte buffer.
+            let n = unsafe {
+                nix::libc::read(
+                    0,
+                    byte.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    1,
+                )
+            };
+            if n < 0 {
+                let errno = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(0);
+                if errno == nix::libc::EINTR {
+                    if SIGINT_RECEIVED.load(Ordering::SeqCst) {
+                        return LineRead::Interrupted;
                     }
+                    continue;
                 }
-                LineRead::Line(input)
+                return LineRead::Eof;
             }
-            Err(_) => LineRead::Eof,
+            if n == 0 {
+                // EOF without a newline: upstream `input()` raises
+                // EOFError here (a partial line is never delivered).
+                return LineRead::Eof;
+            }
+            // readline parity: with the tty's ECHO off (see
+            // `disable_tty_echo`), the port echoes each input byte itself
+            // as it reads it. Signal characters (Ctrl-C) are consumed by
+            // ISIG before the port ever sees them, so they are never
+            // echoed — exactly as upstream's readline never echoes them.
+            if self.tty_echo && byte[0] != b'\r' {
+                let stdout = io::stdout();
+                let mut locked = stdout.lock();
+                let _ = locked.write_all(&byte[..n as usize]);
+                let _ = locked.flush();
+            }
+            if byte[0] == b'\n' {
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                return LineRead::Line(String::from_utf8_lossy(&buf).into_owned());
+            }
+            buf.push(byte[0]);
         }
     }
 
@@ -697,7 +764,7 @@ impl Session {
         }
 
         for item in &tokens {
-            let candidates = expand_candidates(item);
+            let candidates = expand_shell_wildcards(item);
             if candidates.is_empty() {
                 // Upstream: no candidates -> fail closed on the raw token.
                 return self.warn_path(item);
@@ -759,21 +826,565 @@ fn format_path_for_message(path: &str) -> String {
     }
 }
 
-/// Upstream `sec.expand_shell_wildcards` subset: `~`/`$var` expansion,
-/// then glob against the filesystem (deduped realpaths). Brace expansion
-/// and `**` recursion are recorded gaps; a failing pattern returns no
-/// candidates (upstream fails closed on the raw token).
-fn expand_candidates(item: &str) -> Vec<String> {
+/// Upstream `sec.MAX_WILDCARD_MATCHES`: a pattern matching more candidates
+/// than this fails closed (memory-abuse guard).
+const MAX_WILDCARD_MATCHES: usize = 4096;
+
+/// Upstream `sec.MAX_BRACE_EXPANSIONS`: a brace pattern expanding to more
+/// than this many strings is malformed (fail closed).
+const MAX_BRACE_EXPANSIONS: usize = 256;
+
+/// Upstream `sec._EXTGLOB_OPENERS`: extglob operators that Python's glob
+/// cannot expand (fail closed on the whole item).
+const EXTGLOB_OPENERS: [&str; 5] =["@(", "!(", "+(", "*(", "?("];
+
+/// Upstream `sec.expand_shell_wildcards`: expand `~`/`$var`, then brace-
+/// expand (fail closed when malformed or over the fan-out limit), then
+/// glob each pattern against the filesystem with CPython `glob` semantics
+/// (`recursive=True`, hidden files excluded unless the pattern component
+/// starts with `.`), dedupe realpaths, and fail closed (empty result ->
+/// the caller warns the raw token) when the fan-out exceeds
+/// [`MAX_WILDCARD_MATCHES`] or an unescaped extglob appears.
+fn expand_shell_wildcards(item: &str) -> Vec<String> {
+    // `_safe_expand_path`: expanduser then expandvars.
     let expanded = builtins::py_expandvars(&builtins::py_expanduser(item));
-    if expanded.contains('*') || expanded.contains('?') || expanded.contains('[') {
-        // Recorded gap: std::glob is unstable and no glob crate is pinned;
-        // wildcard patterns fail closed (no candidates -> the raw token is
-        // warned, upstream's fail-closed outcome for unresolvable patterns).
+
+    // `_expand_brace_patterns`: None (malformed / over limit) -> [].
+    let patterns = match expand_brace_patterns(&expanded) {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+
+    let mut items: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for pattern in &patterns {
+        // `_contains_unescaped_extglob`: fail closed on the whole item.
+        if contains_unescaped_extglob(pattern) {
+            return Vec::new();
+        }
+        let mut matched = false;
+        for m in iglob(pattern, false, true) {
+            matched = true;
+            let resolved = builtins::py_realpath(Path::new(&m))
+                .to_string_lossy()
+                .into_owned();
+            if !seen.contains(&resolved) {
+                seen.push(resolved.clone());
+                items.push(resolved);
+            }
+            if items.len() > MAX_WILDCARD_MATCHES {
+                return Vec::new();
+            }
+        }
+        if !matched {
+            // No match: upstream falls back to the realpath of the raw
+            // pattern (the ACL still sees it).
+            let resolved = builtins::py_realpath(Path::new(pattern))
+                .to_string_lossy()
+                .into_owned();
+            if !seen.contains(&resolved) {
+                seen.push(resolved.clone());
+                items.push(resolved);
+            }
+            if items.len() > MAX_WILDCARD_MATCHES {
+                return Vec::new();
+            }
+        }
+    }
+    items
+}
+
+/// Upstream `sec._expand_brace_patterns`: shell-style brace expansion with
+/// a fan-out limit; `None` when malformed or the expansion exceeds
+/// [`MAX_BRACE_EXPANSIONS`].
+fn expand_brace_patterns(pattern: &str) -> Option<Vec<String>> {
+    let mut expanded: Vec<String> = Vec::new();
+    brace_walk(pattern, &mut expanded)?;
+    Some(expanded)
+}
+
+/// The `_walk` closure of `_expand_brace_patterns`: expand the first
+/// expandable brace group recursively; `None` on malformed/limit.
+fn brace_walk(current: &str, expanded: &mut Vec<String>) -> Option<()> {
+    if expanded.len() >= MAX_BRACE_EXPANSIONS {
+        return None;
+    }
+    match find_expandable_brace_group(current) {
+        BraceGroup::None => {
+            expanded.push(current.to_string());
+            Some(())
+        }
+        BraceGroup::Malformed => None,
+        BraceGroup::Found {
+            start,
+            end,
+            options,
+        } => {
+            let prefix = &current[..start];
+            let suffix = &current[end + 1..];
+            for option in &options {
+                let mut next = String::new();
+                next.push_str(prefix);
+                next.push_str(option);
+                next.push_str(suffix);
+                brace_walk(&next, expanded)?;
+            }
+            Some(())
+        }
+    }
+}
+
+/// One result of `_find_expandable_brace_group`.
+enum BraceGroup {
+    /// No expandable group: the pattern is literal.
+    None,
+    /// Malformed brace syntax (unmatched `{`/`}`, dangling escape).
+    Malformed,
+    /// The first expandable group (byte offsets into the pattern).
+    Found {
+        start: usize,
+        end: usize,
+        options: Vec<String>,
+    },
+}
+
+/// Upstream `sec._find_expandable_brace_group`: the first `{...}` group
+/// with more than one comma-separated option (byte offsets).
+fn find_expandable_brace_group(pattern: &str) -> BraceGroup {
+    let bytes = pattern.as_bytes();
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c != b'{' {
+            i += 1;
+            continue;
+        }
+        let Some(end) = find_matching_brace(pattern, i) else {
+            return BraceGroup::Malformed;
+        };
+        let body = &pattern[i + 1..end];
+        let options = match split_brace_options(body) {
+            Some(o) => o,
+            None => return BraceGroup::Malformed,
+        };
+        if !options.is_empty() {
+            return BraceGroup::Found {
+                start: i,
+                end,
+                options,
+            };
+        }
+        i = end + 1;
+    }
+    BraceGroup::None
+}
+
+/// Upstream `sec._find_matching_brace`: index of the `}` matching
+/// `pattern[start] == '{'` (None when unbalanced).
+fn find_matching_brace(pattern: &str, start: usize) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    let mut escaped = false;
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+            if depth < 0 {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Upstream `sec._split_brace_options`: split one brace body into
+/// top-level comma-separated options; `None` when malformed (dangling
+/// escape or unbalanced `{}`); empty vec when there is a single option.
+fn split_brace_options(body: &str) -> Option<Vec<String>> {
+    let mut options: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    let mut depth = 0i32;
+    for c in body.chars() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => {
+                current.push(c);
+                escaped = true;
+            }
+            '{' => {
+                current.push(c);
+                depth += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    return None;
+                }
+                current.push(c);
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                options.push(std::mem::take(&mut current));
+            }
+            other => current.push(other),
+        }
+    }
+    if escaped || depth != 0 {
+        return None;
+    }
+    options.push(current);
+    if options.len() <= 1 {
+        return Some(Vec::new());
+    }
+    Some(options)
+}
+
+/// Upstream `sec._contains_unescaped_extglob`: an unescaped extglob
+/// operator (`@(`, `!(`, `+(`, `*(`, `?(`) anywhere but the last byte.
+fn contains_unescaped_extglob(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut escaped = false;
+    for i in 0..chars.len().saturating_sub(1) {
+        let c = chars[i];
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        let two: String = chars[i..i + 2].iter().collect();
+        if EXTGLOB_OPENERS.contains(&two.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Upstream CPython `glob.iglob` (recursive=True) for one pattern, ported
+/// from `glob._iglob`/`_glob1`/`_glob0`/`_glob2` with `root_dir=""`,
+/// `dir_fd=None` and the `dironly` flag threaded through the recursion.
+/// Returns the matched pathnames in glob's order (directory listing order
+/// preserved per component).
+fn iglob(pathname: &str, dironly: bool, recursive: bool) -> Vec<String> {
+    let (dirname, basename) = py_path_split(pathname);
+    if !has_magic(pathname) {
+        if !basename.is_empty() {
+            if lexists(pathname) {
+                return vec![pathname.to_string()];
+            }
+        } else if isdir(&dirname) {
+            // Patterns ending with a slash match only directories.
+            return vec![pathname.to_string()];
+        }
         return Vec::new();
     }
-    vec![builtins::py_realpath(Path::new(&expanded))
-        .to_string_lossy()
-        .into_owned()]
+    if dirname.is_empty() {
+        if recursive && basename == "**" {
+            return glob2("", dironly);
+        }
+        return glob1("", &basename, dironly);
+    }
+    // A magic dirname recurses with dironly=true (directories only).
+    let dirs: Vec<String> = if has_magic(&dirname) {
+        iglob(&dirname, true, recursive)
+    } else {
+        vec![dirname.clone()]
+    };
+    let mut out: Vec<String> = Vec::new();
+    for d in dirs {
+        // root_dir is "" throughout: _join("", d) == d.
+        let names: Vec<String> = if has_magic(&basename) {
+            if recursive && basename == "**" {
+                glob2(&d, dironly)
+            } else {
+                glob1(&d, &basename, dironly)
+            }
+        } else {
+            glob0(&d, &basename)
+        };
+        for name in names {
+            out.push(path_join(&d, &name));
+        }
+    }
+    out
+}
+
+/// `glob._glob1`: list `dirname`, drop hidden names unless the pattern
+/// component is hidden, then fnmatch-filter (order preserved).
+fn glob1(dirname: &str, pattern: &str, dironly: bool) -> Vec<String> {
+    let mut names = list_dir(dirname, dironly);
+    if !is_hidden(pattern) {
+        names.retain(|n| !is_hidden(n));
+    }
+    names.retain(|n| fnmatch_match(pattern, n));
+    names
+}
+
+/// `glob._glob0`: a literal basename — exists? (or, empty basename: the
+/// dirname itself is a directory?).
+fn glob0(dirname: &str, basename: &str) -> Vec<String> {
+    if !basename.is_empty() {
+        if lexists(&path_join(dirname, basename)) {
+            return vec![basename.to_string()];
+        }
+        Vec::new()
+    } else if isdir(dirname) {
+        vec![basename.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `glob._glob2` for the `**` pattern: the current directory (empty
+/// string) plus every name recursively (hidden names excluded).
+fn glob2(dirname: &str, dironly: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if dirname.is_empty() || isdir(dirname) {
+        out.push(String::new());
+    }
+    for x in rlist_dir(dirname, dironly) {
+        out.push(x.clone());
+        let path = if dirname.is_empty() {
+            x.clone()
+        } else {
+            path_join(dirname, &x)
+        };
+        for y in rlist_dir(&path, dironly) {
+            out.push(path_join(&x, &y));
+        }
+    }
+    out
+}
+
+/// `glob._rlistdir`: every (non-hidden) name under `dirname`, recursively,
+/// as relative pathnames.
+fn rlist_dir(dirname: &str, dironly: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in list_dir(dirname, dironly) {
+        if is_hidden(&name) {
+            continue;
+        }
+        out.push(name.clone());
+        let path = if dirname.is_empty() {
+            name.clone()
+        } else {
+            path_join(dirname, &name)
+        };
+        for y in rlist_dir(&path, dironly) {
+            out.push(path_join(&name, &y));
+        }
+    }
+    out
+}
+
+/// `glob._listdir`/`_iterdir`: directory entries (directories only when
+/// `dironly`); an unreadable directory yields nothing.
+fn list_dir(dirname: &str, dironly: bool) -> Vec<String> {
+    let target = if dirname.is_empty() { "." } else { dirname };
+    let Ok(entries) = std::fs::read_dir(target) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        // `entry.is_dir()` follows symlinks (CPython's scandir entry).
+        if !dironly || entry.metadata().is_ok_and(|m| m.is_dir()) {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names
+}
+
+/// `glob.has_magic`: any of `*`, `?`, `[`.
+fn has_magic(s: &str) -> bool {
+    s.contains(['*', '?', '['])
+}
+
+/// `glob._ishidden`: a leading dot.
+fn is_hidden(path: &str) -> bool {
+    path.starts_with('.')
+}
+
+/// `glob._lexists`: lstat succeeds (a dangling symlink counts).
+fn lexists(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// `glob._isdir`: stat succeeds and it is a directory.
+fn isdir(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// `glob._join`: join two path fragments (empty side wins).
+fn path_join(a: &str, b: &str) -> String {
+    if a.is_empty() || b.is_empty() {
+        if a.is_empty() {
+            b.to_string()
+        } else {
+            a.to_string()
+        }
+    } else {
+        format!("{a}/{b}")
+    }
+}
+
+/// `posixpath.split`: split at the last `/`; trailing separators are
+/// stripped from the head unless the head is all separators.
+fn py_path_split(p: &str) -> (String, String) {
+    let i = match p.rfind('/') {
+        Some(i) => i + 1,
+        None => 0,
+    };
+    let head = &p[..i];
+    let tail = &p[i..];
+    if !head.is_empty() && head.chars().all(|c| c == '/') {
+        (head.to_string(), tail.to_string())
+    } else if head.is_empty() {
+        (String::new(), tail.to_string())
+    } else {
+        (head.trim_end_matches('/').to_string(), tail.to_string())
+    }
+}
+
+/// `fnmatch` semantics for one pathname component (case-sensitive, as
+/// `fnmatch.filter` uses `fnmatchcase` on POSIX): `*` any sequence, `?`
+/// one character, `[seq]` a character set (`!` negation — `^` is literal,
+/// as in fnmatch — `a-z` ranges, `]` literal when first), every other
+/// character literal — including `\` (fnmatch has no escape character).
+fn fnmatch_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fm_eval(&p, 0, &t, 0)
+}
+
+/// The recursive core of `fnmatch_match`.
+fn fm_eval(p: &[char], pi: usize, t: &[char], ti: usize) -> bool {
+    if pi == p.len() {
+        return ti == t.len();
+    }
+    match p[pi] {
+        '*' => {
+            let mut i = ti;
+            loop {
+                if fm_eval(p, pi + 1, t, i) {
+                    return true;
+                }
+                if i >= t.len() {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        '?' => ti < t.len() && fm_eval(p, pi + 1, t, ti + 1),
+        '[' => {
+            if ti >= t.len() {
+                return false;
+            }
+            match parse_fm_set(p, pi) {
+                Some((set, next)) => set.contains(t[ti]) && fm_eval(p, next, t, ti + 1),
+                // Unterminated `[`: fnmatch translates a literal `\[`.
+                None => t[ti] == '[' && fm_eval(p, pi + 1, t, ti + 1),
+            }
+        }
+        c => ti < t.len() && t[ti] == c && fm_eval(p, pi + 1, t, ti + 1),
+    }
+}
+
+/// One parsed `[seq]`: which characters match and the index just past
+/// the closing `]`.
+struct FmSet {
+    negate: bool,
+    items: Vec<FmSetItem>,
+}
+
+/// One element of a character set: a single character or a range.
+enum FmSetItem {
+    Char(char),
+    Range(char, char),
+}
+
+impl FmSet {
+    fn contains(&self, c: char) -> bool {
+        let mut hit = self.items.iter().any(|item| match item {
+            FmSetItem::Char(x) => *x == c,
+            FmSetItem::Range(a, b) => *a <= c && c <= *b,
+        });
+        if self.negate {
+            hit = !hit;
+        }
+        hit
+    }
+}
+
+/// Parse `[seq]` starting at `p[start] == '['`; `None` when unterminated
+/// (fnmatch then treats `[` as literal). Follows fnmatch.translate: only
+/// `!` right after `[` negates (`^` is literal, as in fnmatch); a `]` in
+/// first position is literal; `-` between two characters is a range.
+fn parse_fm_set(p: &[char], start: usize) -> Option<(FmSet, usize)> {
+    let mut i = start + 1;
+    let mut negate = false;
+    if i < p.len() && p[i] == '!' {
+        negate = true;
+        i += 1;
+    }
+    if i < p.len() && p[i] == ']' {
+        i += 1; // literal `]` in first position
+    }
+    let body_start = i;
+    while i < p.len() && p[i] != ']' {
+        i += 1;
+    }
+    if i >= p.len() {
+        return None; // no closing `]`
+    }
+    // p[i] == ']': the set body is p[body_start..i].
+    let mut items: Vec<FmSetItem> = Vec::new();
+    let mut j = body_start;
+    while j < i {
+        // A `-` between two characters forms a range; a leading or
+        // trailing `-` is a literal (fnmatch/RE set semantics).
+        if j + 2 < i && p[j + 1] == '-' {
+            items.push(FmSetItem::Range(p[j], p[j + 2]));
+            j += 3;
+        } else {
+            items.push(FmSetItem::Char(p[j]));
+            j += 1;
+        }
+    }
+    Some((FmSet { negate, items }, i + 1))
 }
 
 /// The `check_paths` outcome: the line is clean, was warned (and must
@@ -788,6 +1399,62 @@ enum PathOutcome {
 enum LineRead {
     Line(String),
     Eof,
+    /// SIGINT arrived while the prompt was pending: upstream's
+    /// `except KeyboardInterrupt` branch (write `\n`, re-prompt).
+    Interrupted,
+}
+
+/// Ctrl-C latch: the SIGINT handler only sets this (a single atomic store —
+/// async-signal-safe); `read_line` checks it when a read returns EINTR.
+/// Upstream equivalent: the CPython-level KeyboardInterrupt raised inside
+/// `input()`, caught by `cmdloop`/`cli.py`.
+static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+/// The SIGINT handler: latch the interrupt, nothing else. The disposition
+/// resets to default across `exec`, so an exec'd child still dies on
+/// Ctrl-C exactly as upstream's does.
+extern "C" fn on_sigint(_signum: nix::libc::c_int) {
+    SIGINT_RECEIVED.store(true, Ordering::SeqCst);
+}
+
+/// Put the tty in the port's echo mode, returning the previous termios
+/// for restoration: ECHO **off** (the kernel echoes nothing), ISIG on
+/// (Ctrl-C raises SIGINT, never echoed), ICANON/IEXTEN untouched.
+///
+/// Why: upstream runs under GNU readline, which puts the tty in
+/// non-canonical, non-echoing mode — readline echoes the line itself and
+/// never echoes Ctrl-C (ISIG consumes it before readline sees it). The
+/// port reads cooked (recorded deviation, see `read_line`), so the kernel
+/// would echo the input — including a raw `\x03` for Ctrl-C — and the
+/// transcript would diverge from the recorded journey. With ECHO off the
+/// kernel echoes nothing; the port echoes each input byte itself as it
+/// reads it (the readline equivalent), so ordinary lines, the Ctrl-C
+/// newline-and-reprompt, and EOF are all byte-identical to upstream.
+fn disable_tty_echo() -> Option<nix::libc::termios> {
+    // SAFETY: fd 0 is this process's stdin; the termios structs are local.
+    unsafe {
+        let mut orig = std::mem::MaybeUninit::<nix::libc::termios>::uninit();
+        if nix::libc::tcgetattr(0, orig.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let original = orig.assume_init();
+        let mut t = original;
+        t.c_lflag &= !(nix::libc::ECHO as nix::libc::tcflag_t);
+        // tcsetattr's second argument is an *action* (TCSANOW/TCSADRAIN/
+        // TCSAFLUSH), not the TCSETS ioctl number — TCSANOW: change now.
+        if nix::libc::tcsetattr(0, nix::libc::TCSANOW as nix::libc::c_int, &t) != 0 {
+            return None;
+        }
+        Some(original)
+    }
+}
+
+/// Restore a termios snapshot taken by [`disable_tty_echo`] (best effort).
+fn restore_termios(saved: &nix::libc::termios) {
+    // SAFETY: fd 0 is this process's stdin; `saved` is a valid termios.
+    unsafe {
+        nix::libc::tcsetattr(0, nix::libc::TCSANOW as nix::libc::c_int, saved);
+    }
 }
 
 /// Upstream `_command_exists` for a bare executable: shell builtins pass;
@@ -893,19 +1560,35 @@ pub fn run_main(args: Vec<String>) -> i32 {
         });
     }
 
-    // Ctrl-C: ignore (upstream keeps the session alive on
-    // KeyboardInterrupt; the port neither dies nor re-prompts — recorded
-    // gap, the corpus does not exercise it).
+    // Ctrl-C: upstream `cmdloop` catches KeyboardInterrupt around the
+    // prompt/input (and `cli.py` catches it around the whole session):
+    // it writes a newline to stdout and re-prompts — the session lives.
+    // The port mirrors that: the handler only latches the flag (an
+    // async-signal-safe store); `read_line` surfaces the interrupt on
+    // EINTR and `step()` emits the newline + re-prompts.
     unsafe {
         let _ = nix::sys::signal::sigaction(
             nix::sys::signal::Signal::SIGINT,
             &nix::sys::signal::SigAction::new(
-                nix::sys::signal::SigHandler::SigIgn,
-                nix::sys::signal::SaFlags::SA_RESTART,
+                nix::sys::signal::SigHandler::Handler(on_sigint),
+                nix::sys::signal::SaFlags::empty(),
                 nix::sys::signal::SigSet::empty(),
             ),
         );
     }
+
+    // readline parity: upstream's readline runs with ECHO off (it echoes
+    // the line itself), so Ctrl-C is never echoed. The port reads cooked,
+    // so on a tty stdin it turns ECHO off too and echoes each input byte
+    // itself as it reads it (see `read_line`) — byte-identical to
+    // readline's echo for ordinary lines, and Ctrl-C (consumed by ISIG)
+    // is never echoed. Restored on exit (best effort).
+    let termios_saved = if unsafe { nix::libc::isatty(0) } != 0 {
+        disable_tty_echo()
+    } else {
+        None
+    };
+    session.tty_echo = termios_saved.is_some();
 
     // readline-style history: the file loads into the session history.
     {
@@ -941,6 +1624,11 @@ pub fn run_main(args: Vec<String>) -> i32 {
         if !session.ctx.history.is_empty() {
             let _ = std::fs::write(&hist, session.ctx.history.join("\n") + "\n");
         }
+    }
+
+    // readline parity: restore the tty termios snapshot (if any).
+    if let Some(saved) = &termios_saved {
+        restore_termios(saved);
     }
 
     match action {
@@ -1055,5 +1743,129 @@ mod tests {
             // without any `run_main` reference in default builds.
             assert!(!crate::flag::feature_enabled());
         }
+    }
+
+    // -- wildcard expansion (sec.expand_shell_wildcards port) --------------
+
+    /// `sec._expand_brace_patterns`: comma options fan out; no comma or
+    /// malformed braces fail closed (None).
+    #[test]
+    fn brace_expansion() {
+        assert_eq!(
+            expand_brace_patterns("a{b,c}d"),
+            Some(vec!["abd".to_string(), "acd".to_string()])
+        );
+        assert_eq!(expand_brace_patterns("plain"), Some(vec!["plain".to_string()]));
+        assert_eq!(expand_brace_patterns("a{b,c{d,e}f}"), Some(vec![
+            "ab".to_string(),
+            "acdf".to_string(),
+            "acef".to_string()
+        ]));
+        // Malformed: unmatched '{'.
+        assert_eq!(expand_brace_patterns("a{b"), None);
+        // Single option (no comma) is not a group: literal.
+        assert_eq!(expand_brace_patterns("a{b}c"), Some(vec!["a{b}c".to_string()]));
+    }
+
+    /// `sec._contains_unescaped_extglob`: openers fail closed unless
+    /// escaped.
+    #[test]
+    fn extglob_detection() {
+        assert!(contains_unescaped_extglob("*(@foo)"));
+        assert!(contains_unescaped_extglob("a?(b)c"));
+        assert!(!contains_unescaped_extglob("\\*(@foo)"));
+        assert!(!contains_unescaped_extglob("plain"));
+    }
+
+    /// `fnmatch` component semantics: `*`, `?`, `[seq]` (with `!`
+    /// negation), literal `\` (no escape character in fnmatch).
+    #[test]
+    fn fnmatch_component_semantics() {
+        assert!(fnmatch_match("*.txt", "notes.txt"));
+        assert!(!fnmatch_match("*.txt", "notes.txt.bak"));
+        assert!(fnmatch_match("a?c", "abc"));
+        assert!(!fnmatch_match("a?c", "ac"));
+        assert!(fnmatch_match("[!a]b", "cb"));
+        assert!(!fnmatch_match("[!a]b", "ab"));
+        assert!(fnmatch_match("[a-z]", "q"));
+        assert!(!fnmatch_match("[a-z]", "Q"));
+        // fnmatch has no escapes: backslash is literal.
+        assert!(fnmatch_match("\\*", "\\*"));
+        assert!(!fnmatch_match("\\*", "*"));
+        // Unterminated '[' is literal.
+        assert!(fnmatch_match("a[b", "a[b"));
+    }
+
+    /// `posixpath.split` semantics the iglob recursion relies on.
+    #[test]
+    fn path_split_matches_posixpath() {
+        assert_eq!(py_path_split("a/b"), ("a".to_string(), "b".to_string()));
+        assert_eq!(py_path_split("/a/b/"), ("/a/b".to_string(), String::new()));
+        assert_eq!(py_path_split("/a//"), ("/a".to_string(), String::new()));
+        assert_eq!(py_path_split("a"), (String::new(), "a".to_string()));
+        assert_eq!(py_path_split("/"), ("/".to_string(), String::new()));
+    }
+
+    /// End-to-end `expand_shell_wildcards` over a tempdir fixture:
+    /// `*` expands to the real matches (realpath-deduped), a no-match
+    /// pattern falls back to the raw pattern's realpath, and an extglob
+    /// fails closed. (Absolute patterns throughout: the test must not
+    /// touch the process cwd — cargo test runs tests in parallel.)
+    #[test]
+    fn expand_wildcards_over_fixture() {
+        let dir = std::env::temp_dir().join(format!("lshell-wc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"").unwrap();
+        std::fs::write(dir.join("b.txt"), b"").unwrap();
+        let root = dir.display().to_string();
+
+        let mut matches = expand_shell_wildcards(&format!("{root}/*.txt"));
+        matches.sort();
+        assert_eq!(matches.len(), 2, "{matches:?}");
+        assert!(matches[0].ends_with("/a.txt") && matches[1].ends_with("/b.txt"));
+
+        // No match: the raw pattern's realpath is the single candidate.
+        let only = expand_shell_wildcards(&format!("{root}/no-such-*.txt"));
+        assert_eq!(only.len(), 1);
+        assert!(only[0].ends_with("/no-such-*.txt"), "{only:?}");
+
+        // Brace + glob combined: a.txt matches; c.txt has no match and
+        // falls back to its own realpath (upstream's no-match branch).
+        let mut braced = expand_shell_wildcards(&format!("{root}/{{a,c}}.txt"));
+        braced.sort();
+        assert_eq!(braced.len(), 2, "{braced:?}");
+        assert!(braced[0].ends_with("/a.txt") && braced[1].ends_with("/c.txt"));
+
+        // Extglob: fail closed (empty -> caller warns the raw token).
+        assert!(expand_shell_wildcards(&format!("{root}/*(@a|b).txt")).is_empty());
+
+        // Hidden files are excluded unless the pattern starts with '.'.
+        std::fs::write(dir.join(".hidden.txt"), b"").unwrap();
+        let vis = expand_shell_wildcards(&format!("{root}/*.txt"));
+        assert_eq!(vis.len(), 2, "{vis:?}");
+        let hid = expand_shell_wildcards(&format!("{root}/.hidden.txt"));
+        assert_eq!(hid.len(), 1, "{hid:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `iglob` with `**` recursion matches at every depth (recursive=True),
+    /// mirroring CPython `glob.iglob(pattern, recursive=True)`.
+    #[test]
+    fn iglob_recursive_double_star() {
+        let dir = std::env::temp_dir().join(format!("lshell-ig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("x/y")).unwrap();
+        std::fs::write(dir.join("x/y/deep.txt"), b"").unwrap();
+        std::fs::write(dir.join("x/top.txt"), b"").unwrap();
+
+        let mut found = iglob(&format!("{}/x/**/*.txt", dir.display()), false, true);
+        found.sort();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|p| p.ends_with("/x/top.txt")), "{found:?}");
+        assert!(found.iter().any(|p| p.ends_with("/x/y/deep.txt")), "{found:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

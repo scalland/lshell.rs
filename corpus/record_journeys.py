@@ -13,6 +13,8 @@ Journeys recorded
   03 path-denial    : a command touching a forbidden path is refused
   04 limits         : warning counter exhausted -> session terminated, exit 1
   05 exit           : the exit command ends the session cleanly (exit 0)
+  06 ctrl-c         : SIGINT at the prompt — upstream writes a newline and
+                      re-prompts; the session survives (P10 rework round 3)
 
 Per-case files written next to this script's corpus directory:
   <id>.session.json : the INPUTS (cli args + steps) — replay contract
@@ -143,6 +145,25 @@ JOURNEYS = [
         ],
         "teardown": "eof",
     },
+    {
+        "id": "journey-06-ctrl-c",
+        "description": (
+            "Ctrl-C: at the prompt, SIGINT interrupts the pending input; "
+            "the shell survives — upstream cmdloop catches KeyboardInterrupt, "
+            "writes a newline and re-prompts (the same prompt bytes). A "
+            "subsequent allowed command then runs normally and 'exit' ends "
+            "the session cleanly."
+        ),
+        "cli_args": [],
+        "steps": [
+            # Raw byte: ^C (0x03) with no newline — the terminal driver
+            # raises SIGINT on the pending input() read.
+            {"raw": "\x03", "expect": "prompt"},
+            {"send": "echo ctrl-c-alive", "expect": "prompt"},
+            {"send": "exit", "expect": "eof"},
+        ],
+        "teardown": "eof",
+    },
 ]
 
 
@@ -224,7 +245,12 @@ def record_journey(journey, prompt_re, prompt_bytes):
             transcript += child.before or b""
             transcript += prompt_bytes
             for step in journey["steps"]:
-                child.sendline(step["send"].encode())
+                if "raw" in step:
+                    # Raw bytes (e.g. ^C for the Ctrl-C journey): sent
+                    # verbatim, no appended newline.
+                    child.send(step["raw"].encode("latin-1"))
+                else:
+                    child.sendline(step["send"].encode())
                 if step.get("expect", "prompt") == "eof":
                     child.expect(pexpect.EOF)
                     transcript += child.before or b""
