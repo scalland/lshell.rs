@@ -1112,16 +1112,22 @@ mod tests {
     }
 
     /// A fresh temp directory for path fixtures (unique per test+run).
+    /// Unique, unpredictable dir under the gitignored target dir (semgrep
+    /// temp-dir rule): never a fixed name in the shared /tmp.
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "lshell-p5-{}-{}-{}",
-            name,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "lshell-p5-{}-{}-{}",
+                name,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0)
+            ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
