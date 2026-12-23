@@ -68,6 +68,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::process;
 
+use crate::audit::{self, LogLevel, SessionConf};
 use crate::authorizer::{self, Warning};
 use crate::builtins::{self, BUILTINS_LIST, Conf, Context, Delegate, Outputs};
 use crate::config::parse::{self, RawConfig};
@@ -153,6 +154,46 @@ fn effective_scalar(raw: &RawConfig, username: &str, cli: &Cli, key: &str) -> Op
         }
     }
     value
+}
+
+/// Look up a scalar with `[global]` as the base section — upstream
+/// `get_global` seeds the session conf from `[global]` — then `[default]`,
+/// `[<username>]`, and CLI overrides (highest precedence). The audit keys
+/// (`security_audit_json`, `logpath`, `logfilename`, `loglevel`,
+/// `session_id`) are `[global]` keys upstream.
+fn global_scalar(raw: &RawConfig, username: &str, cli: &Cli, key: &str) -> Option<String> {
+    let mut value = None;
+    for section in ["global", "default", username] {
+        if let Some(section) = raw.get_section(section) {
+            if let Some(item) = section.get(key) {
+                value = Some(item.to_string());
+            }
+        }
+    }
+    for (k, v) in &cli.overrides {
+        if k == key {
+            value = Some(v.clone());
+        }
+    }
+    value
+}
+
+/// Build the audit [`SessionConf`] from the resolved config (Q27): the
+/// structured-logging switch, log directory/filename/level, and session
+/// identity — all `[global]`-seeded scalars (see [`global_scalar`]).
+/// `security_audit_json` is the upstream `int(...) == 1` check; `logpath`
+/// is the log DIRECTORY; `logfilename` defaults to the username at emission
+/// time; `loglevel` gates file emission; `session_id` defaults to "".
+fn audit_conf(raw: &RawConfig, user: &str, cli: &Cli) -> SessionConf {
+    let lookup = |key: &str| global_scalar(raw, user, cli, key);
+    let mut audit = SessionConf::default();
+    audit.security_audit_json = scalar_i32(lookup("security_audit_json").as_deref()) == 1;
+    audit.logpath = lookup("logpath").map(PathBuf::from);
+    audit.logfilename = lookup("logfilename").as_deref().map(|v| scalar_str(Some(v), ""));
+    audit.loglevel = scalar_i32(lookup("loglevel").as_deref());
+    audit.session_id = scalar_str(lookup("session_id").as_deref(), "");
+    audit.username = user.to_string();
+    audit
 }
 
 /// Python-`int`-ish parse for config scalars (bare or quoted).
@@ -322,6 +363,10 @@ struct Session {
     host: String,
     /// Builtins' view of the runtime conf + job table + log sink.
     ctx: Context,
+    /// Audit session config (the `conf` slice `audit::log_*` reads): the
+    /// structured-logging switch, log directory/filename/level, and session
+    /// identity, resolved from the config at session start (Q27).
+    audit: SessionConf,
     /// `self.retcode` — last command's exit status (`$?` surface).
     retcode: i32,
     /// True when the session turned the tty's ECHO off and echoes input
@@ -365,6 +410,8 @@ impl Session {
             jobs: Vec::new(),
             logs: Vec::new(),
         };
+        // Audit session config (Q27), resolved from the config at start.
+        let audit = audit_conf(raw, &user, cli);
         Session {
             policy,
             warning_counter: scalar_i32(lookup("warning_counter").as_deref()),
@@ -377,6 +424,7 @@ impl Session {
             user,
             host: hostname(),
             ctx,
+            audit,
             retcode: 0,
             tty_echo: false,
         }
@@ -432,13 +480,33 @@ impl Session {
         None
     }
 
+    /// Emit the audit line for a denial (Q27): upstream `warn_count` /
+    /// `warn_unknown_syntax` log the primary message through the session
+    /// logger — `log.critical` for counted warnings, `log.warning` for the
+    /// uncounted unknown-syntax path. A MINIMAL ECS line carrying the exact
+    /// message text the loop already produces. A silent no-op unless audit
+    /// is enabled and `loglevel > 0`; the side effect is cutover-only.
+    fn audit_denial(&self, message: &str, counted: bool) {
+        let level = if counted {
+            LogLevel::Critical
+        } else {
+            LogLevel::Warning
+        };
+        let _ = audit::log_runtime_message(&self.audit, message, level);
+    }
+
     /// Upstream `warn_unknown_syntax`: strict counts (`unknown syntax`
     /// template, decrement); non-strict writes to stderr, counter intact.
     fn unknown_syntax(&mut self, command: &str) -> Option<i32> {
         if self.strict {
+            // Strict: counted (`warn_count`) -> CRITICAL audit line (Q27).
             let message = format!("lshell: unknown syntax: {command}");
+            self.audit_denial(&message, true);
             return self.apply(Warning::Counted(message));
         }
+        // Non-strict (`warn_unknown_syntax`): WARNING audit line (Q27).
+        let message = format!("lshell: unknown syntax: {command}");
+        self.audit_denial(&message, false);
         let stderr = io::stderr();
         let mut locked = stderr.lock();
         let _ = writeln!(locked, "lshell: unknown syntax: {command}");
@@ -551,6 +619,13 @@ impl Session {
         let verdict = authorizer::verdict_with_strict(&ast, &self.policy, self.strict);
         if !verdict.allow {
             if let Some(warning) = verdict.warning.clone() {
+                // Command-authorization denial (Q27): emit the audit line
+                // with the exact warning text before applying the counter.
+                let (message, counted) = match &warning {
+                    Warning::Counted(m) => (m.clone(), true),
+                    Warning::Uncounted(m) => (m.clone(), false),
+                };
+                self.audit_denial(&message, counted);
                 if let Some(code) = self.apply(warning) {
                     return Action::Exit(code);
                 }
@@ -796,6 +871,9 @@ impl Session {
     /// counted; terminated when the warning limit drops below zero.
     fn warn_path(&mut self, payload: &str) -> PathOutcome {
         let message = format!("lshell: forbidden path: \"{payload}\"");
+        // Path denial (Q27): upstream `warn_count("path", ...)` logs the
+        // primary message at CRITICAL; emit the audit line first.
+        self.audit_denial(&message, true);
         match self.apply(Warning::Counted(message)) {
             Some(code) => PathOutcome::Terminated(code),
             None => PathOutcome::Warned,
@@ -1691,6 +1769,80 @@ mod tests {
             effective_scalar(&raw, "amy", &cli, "warning_counter").as_deref(),
             Some("1")
         );
+    }
+
+    /// Q27: `audit_conf` populates the audit `SessionConf` from the resolved
+    /// config — the `[global]` audit keys, the `int(...) == 1` switch
+    /// semantics, and the username carried for the filename fallback.
+    #[test]
+    fn audit_conf_populated_from_resolved_config() {
+        let raw = parse::parse_config(
+            "<t>",
+            "[global]\nsecurity_audit_json : 1\nlogpath : /var/log/lshell\nlogfilename : audit-%u\nloglevel : 2\nsession_id : s-9\n",
+        )
+        .unwrap();
+        let conf = audit_conf(&raw, "ceo", &Cli::default());
+        assert!(conf.security_audit_json);
+        assert_eq!(conf.logpath.as_deref(), Some(Path::new("/var/log/lshell")));
+        assert_eq!(conf.logfilename.as_deref(), Some("audit-%u"));
+        assert_eq!(conf.loglevel, 2);
+        assert_eq!(conf.session_id, "s-9");
+        assert_eq!(conf.username, "ceo");
+        assert!(conf.enabled(), "switch + directory enables audit");
+
+        // Missing switch / loglevel -> disabled and level 0; no filename.
+        let raw2 = parse::parse_config("<t>", "[global]\nlogpath : /tmp\n").unwrap();
+        let conf2 = audit_conf(&raw2, "ceo", &Cli::default());
+        assert!(!conf2.security_audit_json);
+        assert_eq!(conf2.loglevel, 0);
+        assert_eq!(conf2.logfilename, None);
+    }
+
+    /// Q27: the denial paths invoke the audit emitter — `warn_path` and
+    /// `unknown_syntax` append the MINIMAL ECS line (exact message text,
+    /// correct level, no `event.*` fields) to `<logpath>/<username>.log`.
+    #[test]
+    fn denial_paths_invoke_audit_emitter() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test-tmp")
+            .join(format!("lshell_rs_d15_denial_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let raw =
+            parse::parse_config("<t>", "[default]\nallowed : ['ls']\nforbidden : []\n").unwrap();
+        let mut session =
+            Session::new(Policy::default(), &raw, &Cli::default(), "ceo".to_string());
+        let mut audit = SessionConf::default();
+        audit.security_audit_json = true;
+        audit.logpath = Some(dir.clone());
+        audit.loglevel = 2;
+        audit.session_id = "s-42".to_string();
+        audit.username = "ceo".to_string();
+        session.audit = audit;
+
+        // Path denial -> minimal CRITICAL line with the exact message (the
+        // message's quotes are JSON-escaped as `\"` in the emitted line).
+        session.warn_path("/forbidden");
+        let path = dir.join("ceo.log");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("\"log.level\": \"critical\""));
+        assert!(content.contains("lshell: forbidden path: \\\"/forbidden\\\""));
+        assert!(!content.contains("\"event."), "must be a minimal line");
+
+        // Non-strict unknown syntax -> minimal WARNING line.
+        session.strict = false;
+        session.unknown_syntax("bogus$cmd");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("\"log.level\": \"warning\""));
+        assert!(content.contains("lshell: unknown syntax: bogus$cmd"));
+
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// `scalar_str`/`scalar_i32`: bare and quoted config values.

@@ -8,8 +8,11 @@
 //! assert exact bytes against inline fixtures captured from the pinned
 //! source's own output (no dependency on later-phase recordings).
 //!
-//! Side-effecting emission (appending to `logpath`) ships behind the crate's
-//! `cutover` feature (D-T6) and defaults OFF; the pure formatter is always
+//! Side-effecting emission ships behind the crate's `cutover` feature
+//! (D-T6) and defaults OFF: `logpath` is the log DIRECTORY and each line is
+//! appended to `<logpath>/<logfilename|username>.log` (`%y`/`%m`/`%d`/`%u`
+//! substitution, default = username), gated on `loglevel > 0` (upstream
+//! `check_log`, checkconfig.py L247-295). The pure formatter is always
 //! compiled so parity tests need no flags. The operational
 //! tracing/tracing-subscriber JSON stack is a separate follow-on card (D10)
 //! and is intentionally **not** here.
@@ -91,8 +94,17 @@ impl LogLevel {
 pub struct SessionConf {
     /// `conf["security_audit_json"]` — master switch.
     pub security_audit_json: bool,
-    /// `conf["logpath"]` — audit destination; `None` disables emission.
+    /// `conf["logpath"]` — the audit **directory**; `None` disables emission.
+    /// The log file is `<logpath>/<logfilename|username>.log` (upstream
+    /// `check_log`: `os.path.join(log_directory, logfilename + ".log")`).
     pub logpath: Option<PathBuf>,
+    /// `conf["logfilename"]` — log-file base name; `%y`/`%m`/`%d`/`%u` are
+    /// substituted at emission time. `None` falls back to the username
+    /// (upstream `check_log`: `logfilename = getuser()`).
+    pub logfilename: Option<String>,
+    /// `conf["loglevel"]` — file emission is gated on `> 0` (upstream
+    /// `check_log` only adds a `FileHandler` when the level is positive).
+    pub loglevel: i32,
     /// `conf["session_id"]`.
     pub session_id: String,
     /// `conf["username"]`.
@@ -412,18 +424,118 @@ pub fn log_security_event(
         process_command_line: Some(command.unwrap_or("").to_string()),
         security_allowed: Some(allowed),
     };
+    emit_event(conf, &event)
+}
+
+/// Emit one bare runtime message through the session logger — the port of
+/// upstream's `log.critical(msg)` / `log.warning(msg)` calls in `sec.py`
+/// (`warn_count` / `warn_unknown_syntax`). Those records carry only the
+/// message and level (no audit `extra` dict), so `EcsJsonFormatter` renders
+/// a **minimal** ECS line: message + level + the formatter's session/source/
+/// user fields, and no `event.*` attributes. This is the line upstream
+/// writes to `<logpath>/<logfilename|user>.log` for a denied command.
+///
+/// Gated exactly like every emission: `enabled()` and `loglevel > 0`, and
+/// the side effect exists only in `cutover` builds (D-T6).
+pub fn log_runtime_message(
+    conf: &SessionConf,
+    message: &str,
+    level: LogLevel,
+) -> io::Result<()> {
+    if !conf.enabled() {
+        return Ok(());
+    }
+    let event = AuditEvent {
+        message: message.to_string(),
+        session_id: conf.session_id.clone(),
+        level,
+        // source_ip / user_name stay `None` so the formatter resolves them
+        // via the env chain (upstream's bare-logger fallbacks), and every
+        // `event.*` field stays `None` (omitted) — the minimal line.
+        ..Default::default()
+    };
+    emit_event(conf, &event)
+}
+
+/// The shared emission side effect: append `event` as one JSON line to
+/// `<logpath>/<rendered logfilename>.log`.
+///
+/// Upstream `check_log` (checkconfig.py L247-295): `logpath` is the log
+/// DIRECTORY, the file name is `logfilename` (with `%y`/`%m`/`%d`/`%u`
+/// substitution, defaulting to the username) plus `.log`, and the file
+/// handler is only installed when `loglevel > 0`. The file is created if
+/// missing and chmod-ed to `0660` (group-writable for shared operational
+/// access); a failed chmod is tolerated, exactly as upstream's bare
+/// `except OSError: pass`.
+///
+/// The side effect only exists in `cutover` builds; default builds compile
+/// the formatter but never touch the filesystem (D-T6, behind-flag).
+fn emit_event(conf: &SessionConf, event: &AuditEvent) -> io::Result<()> {
     #[cfg(feature = "cutover")]
     {
-        let path = conf.logpath.as_deref().expect("enabled() implies logpath");
+        if conf.loglevel <= 0 {
+            return Ok(());
+        }
+        let dir = conf.logpath.as_deref().expect("enabled() implies logpath");
+        let base = conf.logfilename.as_deref().unwrap_or(&conf.username);
+        let name = render_logfilename(base, &conf.username);
+        let logfile = dir.join(format!("{name}.log"));
         use std::io::Write;
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = OpenOptions::new().create(true).append(true).open(&logfile)?;
         writeln!(file, "{}", event.format())?;
+        // Group-writable logs support shared operational access when the
+        // log directory is group-managed (upstream `os.chmod(logfile, 0o660)`);
+        // tolerate failure exactly as upstream's `except OSError: pass`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&logfile, std::fs::Permissions::from_mode(0o660));
+        }
+        Ok(())
     }
     #[cfg(not(feature = "cutover"))]
     {
-        let _ = event; // formatter stays testable; emission is cut-over gated
+        let _ = (conf, event); // formatter stays testable; emission is cut-over gated
+        Ok(())
     }
-    Ok(())
+}
+
+/// Upstream `check_log` logfilename substitution: `%y`/`%m`/`%d` render the
+/// local date and `%u` the username; any other text passes through.
+#[cfg(feature = "cutover")]
+fn render_logfilename(template: &str, username: &str) -> String {
+    let (year, mon, mday) = local_date_parts();
+    template
+        .replace("%y", &year.to_string())
+        .replace("%m", &format!("{mon:02}"))
+        .replace("%d", &format!("{mday:02}"))
+        .replace("%u", username)
+}
+
+/// Local calendar date (year, 1-based month, day) for the current moment —
+/// the `time.localtime()` `[year, mon, mday]` triple upstream substitutes
+/// into `%y`/`%m`/`%d`.
+#[cfg(feature = "cutover")]
+fn local_date_parts() -> (i64, i64, i64) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut tm = std::mem::MaybeUninit::<nix::libc::tm>::uninit();
+    // SAFETY: `tm` is a valid, writable `tm` and `secs` a sane non-negative
+    // `time_t`; `localtime_r` writes the broken-down local time into it and
+    // returns a pointer to it (never null for a valid input).
+    unsafe {
+        nix::libc::localtime_r(&secs, tm.as_mut_ptr());
+        let tm = tm.assume_init();
+        (
+            tm.tm_year as i64 + 1900,
+            tm.tm_mon as i64 + 1,
+            tm.tm_mday as i64,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -653,6 +765,29 @@ mod tests {
         env::remove_var("SSH_CLIENT");
     }
 
+    /// The MINIMAL ECS line upstream's bare `log.critical(msg)` produces for
+    /// a denied command (phase-4 evidence, Q27): message + level + the
+    /// formatter's session/source/user fields and NO `event.*` attributes —
+    /// byte-for-byte, modulo the (pinned here) timestamp.
+    #[test]
+    fn minimal_runtime_event_is_byte_exact() {
+        let _guard = clean_env();
+        let ev = AuditEvent {
+            message: "lshell: forbidden character: \"rm\"".to_string(),
+            session_id: "s-42".to_string(),
+            level: LogLevel::Critical,
+            ..Default::default()
+        };
+        let expected = format!(
+            "{{\"@timestamp\": \"{TS}\", \"ecs.version\": \"8.11.0\", \
+             \"log.level\": \"critical\", \
+             \"message\": \"lshell: forbidden character: \\\"rm\\\"\", \
+             \"session.id\": \"s-42\", \"source.ip\": \"127.0.0.1\", \
+             \"user.name\": \"\"}}"
+        );
+        assert_eq!(ev.format_with_timestamp(TS), expected);
+    }
+
     #[test]
     fn level_resolution_mirrors_logging_getattr() {
         assert_eq!(LogLevel::resolve(None, true), LogLevel::Info);
@@ -726,10 +861,13 @@ mod tests {
             .join("test-tmp")
             .join(format!("lshell_rs_p4_emit_test_{}_{}", std::process::id(), nanos));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("audit.log");
+        // `logpath` is the log DIRECTORY; with no `logfilename` the file is
+        // `<dir>/<username>.log` (upstream `check_log` default = getuser()).
+        let path = dir.join("ceo.log");
         let conf = SessionConf {
             security_audit_json: true,
-            logpath: Some(path.clone()),
+            logpath: Some(dir.clone()),
+            loglevel: 2,
             session_id: "s-42".to_string(),
             username: "ceo".to_string(),
             ..Default::default()
@@ -749,6 +887,130 @@ mod tests {
         assert_eq!(body, expected);
         assert!(emitted_ts.len() == TS.len() && emitted_ts.ends_with('Z'));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A fresh, unique test directory under the gitignored `target` dir.
+    #[cfg(feature = "cutover")]
+    fn fresh_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test-tmp")
+            .join(format!("lshell_rs_d15_{tag}_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `log_runtime_message` (the bare-logger emission the denial paths use)
+    /// appends the MINIMAL ECS line to `<logpath>/<username>.log` — the
+    /// directory + default-filename + `loglevel > 0` semantics (Q27).
+    #[cfg(feature = "cutover")]
+    #[test]
+    fn cutover_runtime_message_writes_minimal_line_to_user_file() {
+        let dir = fresh_test_dir("rtmin");
+        let path = dir.join("ceo.log");
+        let conf = SessionConf {
+            security_audit_json: true,
+            logpath: Some(dir.clone()),
+            loglevel: 2,
+            session_id: "s-42".to_string(),
+            username: "ceo".to_string(),
+            ..Default::default()
+        };
+        let _guard = clean_env();
+        log_runtime_message(&conf, "lshell: forbidden character: \"rm\"", LogLevel::Critical)
+            .unwrap();
+        let line = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+        assert!(line.ends_with('\n'));
+        let body = &line[..line.len() - 1];
+        // Minimal shape: message + critical level, no event.* / allowed keys.
+        assert!(body.contains("\"log.level\": \"critical\""));
+        assert!(body.contains("\"message\": \"lshell: forbidden character: \\\"rm\\\"\""));
+        assert!(!body.contains("\"event."));
+        assert!(!body.contains("lshell.security.allowed"));
+        // Default filename is the username (no logfilename set).
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `logfilename` `%u` substitution renders `<dir>/<user>.log`
+    /// (upstream `check_log`: `logfilename.replace("%u", getuser())`).
+    #[cfg(feature = "cutover")]
+    #[test]
+    fn cutover_logfilename_percent_u_substitution() {
+        let dir = fresh_test_dir("pctU");
+        let conf = SessionConf {
+            security_audit_json: true,
+            logpath: Some(dir.clone()),
+            logfilename: Some("audit-%u".to_string()),
+            loglevel: 2,
+            session_id: "s-42".to_string(),
+            username: "ceo".to_string(),
+            ..Default::default()
+        };
+        let _guard = clean_env();
+        log_runtime_message(&conf, "lshell: forbidden path: \"/x\"", LogLevel::Critical)
+            .unwrap();
+        let path = dir.join("audit-ceo.log");
+        assert!(path.exists(), "%u must render the username into the file name");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `loglevel = 0` writes zero bytes (no file): upstream installs no
+    /// FileHandler at level 0.
+    #[cfg(feature = "cutover")]
+    #[test]
+    fn cutover_loglevel_zero_writes_nothing() {
+        let dir = fresh_test_dir("lvl0");
+        let conf = SessionConf {
+            security_audit_json: true,
+            logpath: Some(dir.clone()),
+            loglevel: 0,
+            session_id: "s-42".to_string(),
+            username: "ceo".to_string(),
+            ..Default::default()
+        };
+        let _guard = clean_env();
+        log_runtime_message(&conf, "lshell: forbidden character: \"rm\"", LogLevel::Critical)
+            .unwrap();
+        log_command_event(&conf, "rm", false, "no", None).unwrap();
+        let mut bytes = 0;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+        assert_eq!(bytes, 0, "loglevel=0 must write zero bytes");
+    }
+
+    /// `security_audit_json = 0` writes zero bytes: `enabled()` is false, so
+    /// emission early-returns regardless of loglevel.
+    #[cfg(feature = "cutover")]
+    #[test]
+    fn cutover_switch_off_writes_nothing() {
+        let dir = fresh_test_dir("swoff");
+        let conf = SessionConf {
+            security_audit_json: false,
+            logpath: Some(dir.clone()),
+            loglevel: 2,
+            session_id: "s-42".to_string(),
+            username: "ceo".to_string(),
+            ..Default::default()
+        };
+        let _guard = clean_env();
+        log_runtime_message(&conf, "lshell: forbidden character: \"rm\"", LogLevel::Critical)
+            .unwrap();
+        log_command_event(&conf, "rm", false, "no", None).unwrap();
+        let mut bytes = 0;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+        assert_eq!(bytes, 0, "security_audit_json=0 must write zero bytes");
     }
 
     /// Benchmark seed (port side): formats the canonical event N times.
