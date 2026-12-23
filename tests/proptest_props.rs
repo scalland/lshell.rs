@@ -277,7 +277,7 @@ proptest! {
 fn config_parse_pins_valid_and_invalid() {
     // Valid: keys lowercased, sections distinct, DEFAULT bucket works.
     let doc = "[DEFAULT]\nPath : /bin\n[grp:admins]\nPATH : /usr/bin\n";
-    let config = parse::parse_config("pin.conf", &doc).expect("valid doc must parse");
+    let config = parse::parse_config("pin.conf", doc).expect("valid doc must parse");
     let defaults: Vec<(String, String)> = config
         .defaults()
         .iter()
