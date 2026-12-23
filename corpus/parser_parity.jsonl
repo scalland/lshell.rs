@@ -1,0 +1,129 @@
+{"line": "echo \"hello world\" && printf ok", "parses": true, "validate": true, "flat": ["[['echo', '\"hello world\"'], '&&', ['printf', 'ok']]"]}
+{"line": "echo &&&& ls", "parses": false, "validate": null, "flat": null}
+{"line": "echo \"hello world\"", "parses": true, "validate": true, "flat": ["[['echo', '\"hello world\"']]"]}
+{"line": "grep \"error\" /var/log/syslog | sort -u > errors.txt", "parses": true, "validate": true, "flat": ["[['grep', '\"error\"', '/var/log/syslog'], '|', ['sort', '-u', '>', 'errors.txt']]"]}
+{"line": "find / -name \"*.py\" -print | xargs grep \"def \\\"test\\\"\"", "parses": true, "validate": true, "flat": ["[['find', '/', '-name', '\"*.py\"', '-print'], '|', ['xargs', 'grep', '\"def \\\\\"test\\\\\"\"']]"]}
+{"line": "echo \"escaped \\\"quote\\\"\"", "parses": true, "validate": true, "flat": ["[['echo', '\"escaped \\\\\"quote\\\\\"\"']]"]}
+{"line": "tar -czf backup.tar.gz /home/user/data && mv backup.tar.gz /mnt/backup/ || echo \"Backup failed\"", "parses": true, "validate": true, "flat": ["[['tar', '-czf', 'backup.tar.gz', '/home/user/data'], '&&', ['mv', 'backup.tar.gz', '/mnt/backup/'], '||', ['echo', '\"Backup failed\"']]"]}
+{"line": "find / -name \"*.py\" -print | xargs grep \"def \" > functions.txt; echo \"Search complete\" &", "parses": true, "validate": true, "flat": ["[['find', '/', '-name', '\"*.py\"', '-print'], '|', ['xargs', 'grep', '\"def \"', '>', 'functions.txt'], ';', ['echo', '\"Search complete\"', '&']]"]}
+{"line": "grep \"error\" /var/log/syslog | sort -u > errors.txt && echo \"Errors found\" || echo \"No errors\"", "parses": true, "validate": true, "flat": ["[['grep', '\"error\"', '/var/log/syslog'], '|', ['sort', '-u', '>', 'errors.txt'], '&&', ['echo', '\"Errors found\"'], '||', ['echo', '\"No errors\"']]"]}
+{"line": "echo \"hello\" &", "parses": true, "validate": true, "flat": ["[['echo', '\"hello\"', '&']]"]}
+{"line": "ls nRVmmn8RGypVneYIp8HxyVAvaEaD55; echo $?", "parses": true, "validate": true, "flat": ["[['ls', 'nRVmmn8RGypVneYIp8HxyVAvaEaD55'], ';', ['echo', '$?']]"]}
+{"line": "ls", "parses": true, "validate": true, "flat": ["[['ls']]"]}
+{"line": "ls;", "parses": true, "validate": true, "flat": ["[['ls'], ';']"]}
+{"line": "ls &", "parses": true, "validate": true, "flat": ["[['ls', '&']]"]}
+{"line": "ls && ls", "parses": true, "validate": true, "flat": ["[['ls'], '&&', ['ls']]"]}
+{"line": "ls; echo done", "parses": true, "validate": true, "flat": ["[['ls'], ';', ['echo', 'done']]"]}
+{"line": "ls || echo fail", "parses": true, "validate": true, "flat": ["[['ls'], '||', ['echo', 'fail']]"]}
+{"line": "ls | sort -u", "parses": true, "validate": true, "flat": ["[['ls'], '|', ['sort', '-u']]"]}
+{"line": "grep 'a|b' file", "parses": true, "validate": true, "flat": ["[['grep', \"'a|b'\", 'file']]"]}
+{"line": "echo \"a&&b||c\" && echo done", "parses": true, "validate": true, "flat": ["[['echo', '\"a&&b||c\"'], '&&', ['echo', 'done']]"]}
+{"line": "echo \">not a redirect\"", "parses": true, "validate": true, "flat": ["[['echo', '\">not a redirect\"']]"]}
+{"line": "echo 'unterminated", "parses": true, "validate": true, "flat": ["[['echo', \"'unterminated\"]]"]}
+{"line": "echo \"unterminated", "parses": true, "validate": true, "flat": ["[['echo', '\"unterminated']]"]}
+{"line": "echo a\\ b", "parses": true, "validate": true, "flat": ["[['echo', 'a\\\\', 'b']]"]}
+{"line": "echo $(printf '%s' 'a|b') | wc -c", "parses": true, "validate": true, "flat": ["[['echo', \"$( printf '%s' 'a|b' )\"], '|', ['wc', '-c']]"]}
+{"line": "echo ${LSHELL_WORD} && echo done", "parses": true, "validate": true, "flat": ["[['echo', '${ LSHELL_WORD }'], '&&', ['echo', 'done']]"]}
+{"line": "echo ${LSHELL_WORD:-a||b&&c} && echo done", "parses": true, "validate": true, "flat": ["[['echo', '${LSHELL_WORD:-a'], '||', ['b'], '&&', ['c}'], '&&', ['echo', 'done']]"]}
+{"line": "echo $HOME/x", "parses": true, "validate": true, "flat": ["[['echo', '$HOME/x']]"]}
+{"line": "echo `date` && echo done", "parses": true, "validate": true, "flat": ["[['echo', '` date `'], '&&', ['echo', 'done']]"]}
+{"line": "ls > out.txt", "parses": true, "validate": true, "flat": ["[['ls', '>', 'out.txt']]"]}
+{"line": "ls >> out.txt", "parses": true, "validate": true, "flat": ["[['ls', '>>', 'out.txt']]"]}
+{"line": "ls < in.txt", "parses": true, "validate": true, "flat": ["[['ls', '<', 'in.txt']]"]}
+{"line": "ls 2> err.txt", "parses": true, "validate": true, "flat": ["[['ls', '2', '>', 'err.txt']]"]}
+{"line": "ls 2>> err.txt", "parses": true, "validate": true, "flat": ["[['ls', '2', '>>', 'err.txt']]"]}
+{"line": "echo hi >/tmp/out 2>&1", "parses": false, "validate": null, "flat": null}
+{"line": "cmd > a b", "parses": false, "validate": null, "flat": null}
+{"line": "echo >", "parses": false, "validate": null, "flat": null}
+{"line": "ls >", "parses": false, "validate": null, "flat": null}
+{"line": "FOO=bar ls", "parses": true, "validate": true, "flat": ["[[['FOO', '=', 'bar'], 'ls']]"]}
+{"line": "FOO=bar", "parses": true, "validate": true, "flat": ["[[['FOO', '=', 'bar']]]"]}
+{"line": "", "parses": false, "validate": null, "flat": null}
+{"line": "   ", "parses": false, "validate": null, "flat": null}
+{"line": "&& ls", "parses": false, "validate": null, "flat": null}
+{"line": "echo;;ls", "parses": false, "validate": null, "flat": null}
+{"line": "echo ; ; ls", "parses": false, "validate": null, "flat": null}
+{"line": "echo & echo", "parses": false, "validate": null, "flat": null}
+{"line": "ls & echo", "parses": false, "validate": null, "flat": null}
+{"line": "ls &&", "parses": false, "validate": null, "flat": null}
+{"line": "ls ||", "parses": false, "validate": null, "flat": null}
+{"line": "ls |", "parses": false, "validate": null, "flat": null}
+{"line": "echo \"a && b", "parses": true, "validate": true, "flat": ["[['echo', '\"a'], '&&', ['b']]"]}
+{"line": "echo 'a | b", "parses": true, "validate": true, "flat": ["[['echo', \"'a\"], '|', ['b']]"]}
+{"line": "echo `a ; b", "parses": true, "validate": true, "flat": ["[['echo', '`a'], ';', ['b']]"]}
+{"line": "echo $(a; b)", "parses": true, "validate": true, "flat": ["[['echo', '$( a; b )']]"]}
+{"line": "echo a\\'b", "parses": true, "validate": true, "flat": ["[['echo', \"a\\\\'b\"]]"]}
+{"line": "echo \"a\\\"b\"", "parses": true, "validate": true, "flat": ["[['echo', '\"a\\\\\"b\"']]"]}
+{"line": "echo \\; ls", "parses": true, "validate": true, "flat": ["[['echo', '\\\\'], ';', ['ls']]"]}
+{"line": "echo \\&\\& ls", "parses": false, "validate": null, "flat": null}
+{"line": "echo ${a b}", "parses": true, "validate": true, "flat": ["[['echo', '${a', 'b}']]"]}
+{"line": "echo ${}", "parses": true, "validate": true, "flat": ["[['echo', '${}']]"]}
+{"line": "echo ${a}b", "parses": true, "validate": true, "flat": ["[['echo', '${ a }', 'b']]"]}
+{"line": "echo $ {a}", "parses": true, "validate": true, "flat": ["[['echo', '$', '{a}']]"]}
+{"line": "echo ${a}${b}", "parses": true, "validate": true, "flat": ["[['echo', '${ a }', '${ b }']]"]}
+{"line": "echo \"a|b\" ; ls", "parses": true, "validate": true, "flat": ["[['echo', '\"a|b\"'], ';', ['ls']]"]}
+{"line": "echo `a|b` ; ls", "parses": true, "validate": true, "flat": ["[['echo', '` a|b `'], ';', ['ls']]"]}
+{"line": "echo $(a|b) ; ls", "parses": true, "validate": true, "flat": ["[['echo', '$( a|b )'], ';', ['ls']]"]}
+{"line": "a>b", "parses": true, "validate": true, "flat": ["[['a', '>', 'b']]"]}
+{"line": "a>>b", "parses": true, "validate": true, "flat": ["[['a', '>>', 'b']]"]}
+{"line": "a2>b", "parses": true, "validate": true, "flat": ["[['a2', '>', 'b']]"]}
+{"line": "a>2 b", "parses": false, "validate": null, "flat": null}
+{"line": "ls >a>b", "parses": false, "validate": null, "flat": null}
+{"line": "ls > a>b", "parses": false, "validate": null, "flat": null}
+{"line": "ls > \"a b\"", "parses": true, "validate": true, "flat": ["[['ls', '>', '\"a b\"']]"]}
+{"line": "ls > a;b", "parses": true, "validate": true, "flat": ["[['ls', '>', 'a'], ';', ['b']]"]}
+{"line": "ls >&1", "parses": true, "validate": true, "flat": ["[['ls', '>&', '1']]"]}
+{"line": "ls > &1", "parses": false, "validate": null, "flat": null}
+{"line": "ls > & 1", "parses": false, "validate": null, "flat": null}
+{"line": "ls &> x", "parses": true, "validate": true, "flat": ["[['ls', '&', '>', 'x']]"]}
+{"line": "ls & > x", "parses": true, "validate": true, "flat": ["[['ls', '&', '>', 'x']]"]}
+{"line": "a &> b", "parses": true, "validate": true, "flat": ["[['a', '&', '>', 'b']]"]}
+{"line": "a > b > c", "parses": false, "validate": null, "flat": null}
+{"line": "a >> b >> c", "parses": false, "validate": null, "flat": null}
+{"line": "a>&b", "parses": true, "validate": true, "flat": ["[['a', '>&', 'b']]"]}
+{"line": "ls > `c`", "parses": true, "validate": true, "flat": ["[['ls', '>', '` c `']]"]}
+{"line": "ls > $x", "parses": true, "validate": true, "flat": ["[['ls', '>', '$x']]"]}
+{"line": "ls 2>&1", "parses": true, "validate": true, "flat": ["[['ls', '2', '>&', '1']]"]}
+{"line": "ls 2>&1 | wc", "parses": true, "validate": true, "flat": ["[['ls', '2', '>&', '1'], '|', ['wc']]"]}
+{"line": "echo a|b > c 2> d", "parses": false, "validate": null, "flat": null}
+{"line": "echo &; ls", "parses": true, "validate": true, "flat": ["[['echo', '&'], ';', ['ls']]"]}
+{"line": "echo & | ls", "parses": true, "validate": true, "flat": ["[['echo', '&'], '|', ['ls']]"]}
+{"line": "a &;", "parses": true, "validate": true, "flat": ["[['a', '&'], ';']"]}
+{"line": "a & ;", "parses": true, "validate": true, "flat": ["[['a', '&'], ';']"]}
+{"line": "echo & & ls", "parses": false, "validate": null, "flat": null}
+{"line": "a >b & c", "parses": false, "validate": null, "flat": null}
+{"line": "a&b", "parses": false, "validate": null, "flat": null}
+{"line": "&", "parses": false, "validate": null, "flat": null}
+{"line": ";", "parses": false, "validate": null, "flat": null}
+{"line": "|", "parses": false, "validate": null, "flat": null}
+{"line": "&&", "parses": false, "validate": null, "flat": null}
+{"line": "echo ; echo ; ", "parses": true, "validate": true, "flat": ["[['echo'], ';', ['echo'], ';']"]}
+{"line": "echo;echo", "parses": true, "validate": true, "flat": ["[['echo'], ';', ['echo']]"]}
+{"line": "echo; echo;", "parses": true, "validate": true, "flat": ["[['echo'], ';', ['echo'], ';']"]}
+{"line": "echo na\u00efve", "parses": false, "validate": null, "flat": null}
+{"line": "echo\u007fdel", "parses": false, "validate": null, "flat": null}
+{"line": "echo\u000bvertical", "parses": true, "validate": true, "flat": ["[['echovertical']]"]}
+{"line": "\u0000\u0001\u001f", "parses": false, "validate": null, "flat": null}
+{"line": "\\", "parses": true, "validate": true, "flat": ["[['\\\\']]"]}
+{"line": "\"", "parses": true, "validate": true, "flat": ["[['\"']]"]}
+{"line": "'", "parses": true, "validate": true, "flat": ["[[\"'\"]]"]}
+{"line": "`", "parses": true, "validate": true, "flat": ["[['`']]"]}
+{"line": "$(", "parses": true, "validate": true, "flat": ["[['$(']]"]}
+{"line": "${", "parses": true, "validate": true, "flat": ["[['${']]"]}
+{"line": "$(())", "parses": true, "validate": true, "flat": ["[['$( ( )', ')']]"]}
+{"line": "${}}", "parses": true, "validate": true, "flat": ["[['${}}']]"]}
+{"line": "&&&&", "parses": false, "validate": null, "flat": null}
+{"line": ";;;;", "parses": false, "validate": null, "flat": null}
+{"line": "&&|||;;", "parses": false, "validate": null, "flat": null}
+{"line": ">>><<<", "parses": false, "validate": null, "flat": null}
+{"line": "2>2>2>", "parses": false, "validate": null, "flat": null}
+{"line": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "parses": true, "validate": false, "flat": ["[['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']]"]}
+{"line": "a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a", "parses": true, "validate": true, "flat": ["[['a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a']]"]}
+{"line": "\t\r\n", "parses": false, "validate": null, "flat": null}
+{"line": "\u00e9\u4e2d\ud83d\ude00 > \u6587\u4ef6", "parses": false, "validate": null, "flat": null}
+{"line": "echo 'a' \"b\" `c` $(d) ${e}", "parses": true, "validate": true, "flat": ["[['echo', \"'a'\", '\"b\"', '` c `', '$( d )', '${ e }']]"]}
+{"line": "a&", "parses": true, "validate": true, "flat": ["[['a', '&']]"]}
+{"line": "a &&& b", "parses": false, "validate": null, "flat": null}
+{"line": "a | | b", "parses": false, "validate": null, "flat": null}
+{"line": "echo\u0000ok", "parses": true, "validate": true, "flat": ["[['echook']]"]}
+{"line": "echo\ta\tb", "parses": true, "validate": true, "flat": ["[['echo', 'a', 'b']]"]}
