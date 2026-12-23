@@ -1,0 +1,13 @@
+{"cmd": "echo hello", "env_set": {}, "expect": {"retcode": 0, "stderr": "", "stdout": "hello\n"}, "extra_env": {}, "id": "echo-hello", "limits": {}}
+{"cmd": "exit 42", "env_set": {}, "expect": {"retcode": 42, "stderr": "", "stdout": ""}, "extra_env": {}, "id": "exit-42", "limits": {}}
+{"cmd": "false", "env_set": {}, "expect": {"retcode": 1, "stderr": "", "stdout": ""}, "extra_env": {}, "id": "false", "limits": {}}
+{"cmd": "lshell_parity_no_such_command", "env_set": {}, "expect": {"retcode": 127, "stderr": "bash: line 1: lshell_parity_no_such_command: command not found\n", "stdout": ""}, "extra_env": {}, "id": "not-found", "limits": {}}
+{"cmd": "echo out; echo err >&2", "env_set": {}, "expect": {"retcode": 0, "stderr": "err\n", "stdout": "out\n"}, "extra_env": {}, "id": "stderr-passthrough", "limits": {}}
+{"cmd": "sleep 5", "env_set": {}, "expect": {"retcode": 124, "stderr": "lshell: command timed out after 1s: sleep 5\n", "stdout": ""}, "extra_env": {}, "id": "timeout-1s-kills", "limits": {"command_timeout": 1}}
+{"cmd": "sleep 3", "env_set": {}, "expect": {"retcode": 124, "stderr": "lshell: command timed out after 2s: sleep 3\n", "stdout": ""}, "extra_env": {}, "id": "timeout-2s-message", "limits": {"command_timeout": 2}}
+{"cmd": "sleep 0.2; echo done", "env_set": {}, "expect": {"retcode": 0, "stderr": "", "stdout": "done\n"}, "extra_env": {}, "id": "timeout-not-exceeded", "limits": {"command_timeout": 1}}
+{"cmd": "grep 'Max processes' /proc/self/limits", "env_set": {}, "expect": {"retcode": 0, "stderr": "", "stdout": "Max processes             4095                 4095                 processes \n"}, "extra_env": {}, "id": "max-processes-applied", "limits": {"max_processes": 4095}}
+{"cmd": "test \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" && echo same-session || echo mismatch", "env_set": {}, "expect": {"retcode": 0, "stderr": "", "stdout": "same-session\n"}, "extra_env": {}, "id": "new-session", "limits": {}}
+{"cmd": "echo \"[${BASH_ENV}]\"", "env_set": {"BASH_ENV": "/tmp/parity-evil-env"}, "expect": {"retcode": 0, "stderr": "", "stdout": "[]\n"}, "extra_env": {}, "id": "bash-env-stripped", "limits": {}}
+{"cmd": "echo \"[${ENV}]\"", "env_set": {"ENV": "/tmp/parity-evil-env"}, "expect": {"retcode": 0, "stderr": "", "stdout": "[]\n"}, "extra_env": {}, "id": "env-stripped", "limits": {}}
+{"cmd": "echo $LSHELL_PARITY_VAR", "env_set": {}, "expect": {"retcode": 0, "stderr": "", "stdout": "parity-value\n"}, "extra_env": {"LSHELL_PARITY_VAR": "parity-value"}, "id": "extra-env-merged", "limits": {}}
