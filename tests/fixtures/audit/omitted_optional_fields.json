@@ -1,0 +1,27 @@
+{
+  "name": "omitted_optional_fields",
+  "description": "Empty event_action/event_reason/process_command_line are falsy and omitted from the payload exactly as upstream `if event_*:` does.",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell security decision",
+    "session_id": "s-42",
+    "source_ip": "127.0.0.1",
+    "user_name": "ceo",
+    "level": null,
+    "allowed": false,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "",
+    "event_outcome": "failure",
+    "event_reason": "",
+    "process_command_line": "",
+    "security_allowed": false
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"failure\", \"event.type\": [\"access\"], \"log.level\": \"warning\", \"lshell.security.allowed\": false, \"message\": \"lshell security decision\", \"session.id\": \"s-42\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"ceo\"}"
+}

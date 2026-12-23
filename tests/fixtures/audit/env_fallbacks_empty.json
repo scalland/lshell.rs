@@ -1,0 +1,37 @@
+{
+  "name": "env_fallbacks_empty",
+  "description": "No LSHELL_SESSION_ID/LOGNAME/USER in the environment: empty session and username render as empty strings.",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell command authorization decision",
+    "session_id": "",
+    "source_ip": "127.0.0.1",
+    "user_name": "",
+    "level": null,
+    "allowed": true,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "command_authorization",
+    "event_outcome": "success",
+    "event_reason": "ok",
+    "process_command_line": "id",
+    "security_allowed": true
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.action\": \"command_authorization\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"success\", \"event.reason\": \"ok\", \"event.type\": [\"access\"], \"log.level\": \"info\", \"lshell.security.allowed\": true, \"message\": \"lshell command authorization decision\", \"process.command_line\": \"id\", \"session.id\": \"\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"\"}",
+  "env": {
+    "unset": [
+      "SSH_CLIENT",
+      "SSH_CONNECTION",
+      "REMOTE_ADDR",
+      "LOGNAME",
+      "USER",
+      "LSHELL_SESSION_ID"
+    ]
+  }
+}

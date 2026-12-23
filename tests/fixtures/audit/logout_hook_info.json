@@ -1,0 +1,27 @@
+{
+  "name": "logout_hook_info",
+  "description": "Logout hook: session-closed event; default empty command is omitted.",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell logout",
+    "session_id": "s-42",
+    "source_ip": "127.0.0.1",
+    "user_name": "ceo",
+    "level": null,
+    "allowed": true,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "logout",
+    "event_outcome": "success",
+    "event_reason": "session closed",
+    "process_command_line": "",
+    "security_allowed": true
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.action\": \"logout\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"success\", \"event.reason\": \"session closed\", \"event.type\": [\"access\"], \"log.level\": \"info\", \"lshell.security.allowed\": true, \"message\": \"lshell logout\", \"session.id\": \"s-42\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"ceo\"}"
+}

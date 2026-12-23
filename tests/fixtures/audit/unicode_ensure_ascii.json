@@ -1,0 +1,27 @@
+{
+  "name": "unicode_ensure_ascii",
+  "description": "Non-ASCII characters escaped as lowercase \\uXXXX (BMP) and surrogate pairs (astral), per json.dumps ensure_ascii=True.",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell command authorization decision",
+    "session_id": "s-42",
+    "source_ip": "127.0.0.1",
+    "user_name": "ceo",
+    "level": null,
+    "allowed": true,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "command_authorization",
+    "event_outcome": "success",
+    "event_reason": "unicode reason é",
+    "process_command_line": "cat café — 😀 日本語",
+    "security_allowed": true
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.action\": \"command_authorization\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"success\", \"event.reason\": \"unicode reason \\u00e9\", \"event.type\": [\"access\"], \"log.level\": \"info\", \"lshell.security.allowed\": true, \"message\": \"lshell command authorization decision\", \"process.command_line\": \"cat caf\\u00e9 \\u2014 \\ud83d\\ude00 \\u65e5\\u672c\\u8a9e\", \"session.id\": \"s-42\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"ceo\"}"
+}

@@ -1,0 +1,27 @@
+{
+  "name": "allowed_command_info",
+  "description": "Command authorization allow: level info derived from allowed=true (log_command_event happy path).",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell command authorization decision",
+    "session_id": "s-42",
+    "source_ip": "127.0.0.1",
+    "user_name": "ceo",
+    "level": null,
+    "allowed": true,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "command_authorization",
+    "event_outcome": "success",
+    "event_reason": "rule ls allowed",
+    "process_command_line": "ls -la",
+    "security_allowed": true
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.action\": \"command_authorization\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"success\", \"event.reason\": \"rule ls allowed\", \"event.type\": [\"access\"], \"log.level\": \"info\", \"lshell.security.allowed\": true, \"message\": \"lshell command authorization decision\", \"process.command_line\": \"ls -la\", \"session.id\": \"s-42\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"ceo\"}"
+}

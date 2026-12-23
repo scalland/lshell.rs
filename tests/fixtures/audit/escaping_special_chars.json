@@ -1,0 +1,27 @@
+{
+  "name": "escaping_special_chars",
+  "description": "ensure_ascii escaping of quotes, backslash, newline, tab and C0 controls in reason and command line.",
+  "timestamp": "2024-03-15T06:20:31.456Z",
+  "event": {
+    "message": "lshell command authorization decision",
+    "session_id": "s-42",
+    "source_ip": "127.0.0.1",
+    "user_name": "ceo",
+    "level": null,
+    "allowed": true,
+    "event_kind": "event",
+    "event_category": [
+      "authentication",
+      "process"
+    ],
+    "event_type": [
+      "access"
+    ],
+    "event_action": "command_authorization",
+    "event_outcome": "success",
+    "event_reason": "reason with \"quotes\" and \\ backslash",
+    "process_command_line": "echo \"a\\b\" && x\ny\tz\u001f\u0000",
+    "security_allowed": true
+  },
+  "expected_line": "{\"@timestamp\": \"2024-03-15T06:20:31.456Z\", \"ecs.version\": \"8.11.0\", \"event.action\": \"command_authorization\", \"event.category\": [\"authentication\", \"process\"], \"event.kind\": \"event\", \"event.outcome\": \"success\", \"event.reason\": \"reason with \\\"quotes\\\" and \\\\ backslash\", \"event.type\": [\"access\"], \"log.level\": \"info\", \"lshell.security.allowed\": true, \"message\": \"lshell command authorization decision\", \"process.command_line\": \"echo \\\"a\\\\b\\\" && x\\ny\\tz\\u001f\\u0000\", \"session.id\": \"s-42\", \"source.ip\": \"127.0.0.1\", \"user.name\": \"ceo\"}"
+}
