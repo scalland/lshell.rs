@@ -3,3 +3,5 @@ orig/
 /target
 .venv-upstream/
 .lhistory
+# transient .deb staging dir created by the release workflow's packaging step
+deb-stage/

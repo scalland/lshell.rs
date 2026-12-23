@@ -88,6 +88,42 @@ jobs:
             *) echo "::error::unexpected banner '$got' (want 'lshell.rs 0.11.1')"; exit 1 ;;
           esac
 
+      # Package a per-arch .deb so Ubuntu/Debian users can `apt install` (or
+      # `dpkg -i`) lshell.rs directly. The *package* name is `lshell-rs`
+      # (Debian package names must be [a-z0-9+-], no dots); the *installed
+      # binary* keeps its natural dotted name at /usr/bin/lshell.rs, so the
+      # `lshell.rs` command works after install. dpkg-deb is preinstalled on
+      # every ubuntu runner image; --root-owner-group makes the archive
+      # root-owned (reproducible, no chown warnings).
+      - name: Package .deb (Ubuntu/Debian, per-arch)
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${{ needs.version.outputs.version }}"
+          arch="${{ matrix.arch }}"
+          rm -rf deb-stage
+          stage="deb-stage/lshell-rs_${v}_${arch}"
+          mkdir -p "$stage/DEBIAN" "$stage/usr/bin"
+          # the installed command keeps its natural dotted name
+          cp "dist/${BIN}_${v}_linux_${arch}" "$stage/usr/bin/$BIN"
+          chmod 0755 "$stage/usr/bin/$BIN"
+          # printf (not a heredoc) keeps the Debian-mandated leading space on
+          # the Description continuation lines explicit and whitespace-safe.
+          {
+            printf 'Package: lshell-rs\n'
+            printf 'Version: %s\n' "$v"
+            printf 'Architecture: %s\n' "$arch"
+            printf 'Maintainer: Tech Team <tech-team@local>\n'
+            printf 'Description: restricted shell (pure-Rust port of lshell 0.11.1)\n'
+            printf ' lshell.rs is a behaviour-parity port of the lshell\n'
+            printf ' restricted shell. This package installs the lshell.rs\n'
+            printf ' binary at /usr/bin/lshell.rs.\n'
+          } > "$stage/DEBIAN/control"
+          # second arg = output dir; output filename derives from the staging
+          # dir basename -> dist/lshell-rs_<ver>_<arch>.deb
+          dpkg-deb --build --root-owner-group "$stage" dist
+          ls -l "dist/lshell-rs_${v}_${arch}.deb"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.os }}-${{ matrix.arch }}
@@ -112,13 +148,15 @@ jobs:
           v="${{ needs.version.outputs.version }}"
           missing=0
           for arch in amd64 arm64; do
-            f="dist/${BIN}_${v}_linux_${arch}"
-            if [ -f "$f" ]; then
-              echo "ok   $f ($(stat -c%s "$f") bytes)"
-            else
-              echo "::error::missing $f"
-              missing=1
-            fi
+            # bare binary + the Ubuntu/Debian .deb for each arch
+            for f in "dist/${BIN}_${v}_linux_${arch}" "dist/lshell-rs_${v}_${arch}.deb"; do
+              if [ -f "$f" ]; then
+                echo "ok   $f ($(stat -c%s "$f") bytes)"
+              else
+                echo "::error::missing $f"
+                missing=1
+              fi
+            done
           done
           [ "$missing" -eq 0 ] || { ls -l dist; exit 1; }
           ( cd dist && sha256sum ./* > SHA256SUMS && cat SHA256SUMS )
@@ -138,8 +176,12 @@ jobs:
 
             | asset | target |
             |---|---|
-            | `lshell.rs_${{ needs.version.outputs.version }}_linux_amd64`   | x86_64-unknown-linux-gnu |
-            | `lshell.rs_${{ needs.version.outputs.version }}_linux_arm64`   | aarch64-unknown-linux-gnu |
+            | `lshell.rs_${{ needs.version.outputs.version }}_linux_amd64`   | x86_64-unknown-linux-gnu (bare binary) |
+            | `lshell.rs_${{ needs.version.outputs.version }}_linux_arm64`   | aarch64-unknown-linux-gnu (bare binary) |
+            | `lshell-rs_${{ needs.version.outputs.version }}_amd64.deb`     | Ubuntu/Debian amd64 — installs `/usr/bin/lshell.rs` |
+            | `lshell-rs_${{ needs.version.outputs.version }}_arm64.deb`     | Ubuntu/Debian arm64 — installs `/usr/bin/lshell.rs` |
 
             Each binary is smoke-tested on its own runner: it must print the pinned
             banner `lshell.rs 0.11.1` (the upstream version, by parity design).
+            The `.deb` packages install the `lshell.rs` command via
+            `sudo apt install ./lshell-rs_<version>_<arch>.deb` (or `dpkg -i`).
