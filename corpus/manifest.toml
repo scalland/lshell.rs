@@ -1,0 +1,42 @@
+# Parity corpus manifest
+# Run: 20261223-141009-port-https-github-com-ghantoos · Card: D2
+#
+# Records the pinned porting source, the recording environment, the license
+# position, and the explicit corpus exclusion, per decisions.md D-T1, D-T2,
+# D-T5 and the CTO's architecture ruling.
+
+[upstream]
+name = "lshell"
+repo = "https://github.com/ghantoos/lshell"
+# Porting source: stable tag, frozen for parity (D-T1).
+porting_tag = "0.11.1"
+porting_commit = "eb1b1362cf4fa75623b054e9a0a9f01b6c9dbbcf"
+# Divergence reference only (D-T1): master HEAD at pin time. The port is NOT
+# built against master; recorded so a later re-sync can be diffed against it.
+master_head_ref = "05fad5bbd5e7ba38d50971a7dc461852c81ca216"
+master_head_short = "05fad5b"
+# Script that pins orig/lshell to the tag above (fails loudly if unreachable).
+pin_script = "scripts/pin_upstream.sh"
+
+[recording_environment]
+# Corpus recordings are made against the Python original on this host only
+# (D-T5); environment-dependent behavior is pinned by this record.
+host = "this host (Tech Team run machine)"
+os = "linux"
+python_version = "3.12.3"
+oracle = "upstream pytest suite (526 tests) must run green before recording"
+recorded_at = "2026-12-23"
+
+[license]
+# D-T2: the port is a derivative of GPL upstream; pyproject.toml is
+# authoritative over GitHub's language detector.
+spdx = "GPL-3.0-or-later"
+authority = "upstream pyproject.toml: license = { text = \"GPL-3.0-or-later\" }"
+
+[corpus_exclusions]
+# CTO architecture ruling (decisions.md): root-only host-setup modules
+# provision the host; they are out of the binary's runtime scope and replay
+# is infeasible on a typical host. The parity claim excludes them, and this
+# gap is stated explicitly in the delivery report.
+modules = ["hardeninit", "systemsetup"]
+reason = "root-only host-setup modules; out of runtime scope; replay infeasible; parity claim excludes them"
