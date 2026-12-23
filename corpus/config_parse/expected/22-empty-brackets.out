@@ -1,0 +1,2 @@
+ERR	MissingSectionHeader
+M	File contains no section headers.\nfile: '22-empty-brackets.conf', line: 1\n'[]\\n'

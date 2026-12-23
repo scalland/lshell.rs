@@ -1,0 +1,9 @@
+OK
+S	global
+I	a	1
+S	default
+I	b	2
+S	grp:g
+I	c	3
+S	amy
+I	d	4
