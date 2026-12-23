@@ -20,8 +20,12 @@ pub mod flag;
 /// Entry point shared by the binary and the parity harness.
 ///
 /// Prints the version banner and returns the process exit status.
-/// No behaviour beyond the version print until the feature cards land.
+/// D10: also installs the operational structured-logging stack (tracing +
+/// JSON subscriber on stderr) so the default binary emits operational
+/// logs as structured JSON. The byte-exact upstream audit formats are
+/// unaffected — they never route through tracing.
 pub fn run() -> i32 {
+    audit::init_operational_tracing();
     println!("lshell.rs {}", env!("CARGO_PKG_VERSION"));
     0
 }
