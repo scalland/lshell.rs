@@ -1,0 +1,35 @@
+{
+  "id": "journey-04-limits",
+  "description": "Limits: with --warning_counter 1 the first violation warns ('0 violations remaining'); the second violation terminates the session ('warning limit exceeded') with exit code 1.",
+  "config": "lshell-journeys.conf",
+  "cli_args": [
+    "--warning_counter",
+    "1"
+  ],
+  "steps": [
+    {
+      "send": "rm journey-violation-one",
+      "expect": "prompt"
+    },
+    {
+      "send": "rm journey-violation-two",
+      "expect": "eof"
+    }
+  ],
+  "spawn": {
+    "argv": [
+      "<python 3.12.3>",
+      "orig/lshell/bin/lshell",
+      "--config",
+      "<corpus/cases/journeys/lshell-journeys.conf>",
+      "--warning_counter",
+      "1"
+    ],
+    "cwd": "<fresh temp dir; also exported as HOME>",
+    "env_notes": "SSH_*/SSH_ORIGINAL_COMMAND/LSHELL_ARGS/LSHELL_SESSION_ID/LPS1 removed"
+  },
+  "timeout": 10,
+  "expect_after_spawn": "<user>:~\\$  (prompt; regex, not literal)",
+  "transcript": "journey-04-limits.out",
+  "exit_status": "journey-04-limits.exit"
+}

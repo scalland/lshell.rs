@@ -87,7 +87,7 @@ impl LogLevel {
 
 /// Session configuration slice the audit module needs (upstream reads these
 /// keys off the session `conf` dict).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionConf {
     /// `conf["security_audit_json"]` — master switch.
     pub security_audit_json: bool,
@@ -99,18 +99,6 @@ pub struct SessionConf {
     pub username: String,
     /// Storage for `LAST_REASON_KEY` (upstream stashes it in the conf dict).
     last_reason: Option<String>,
-}
-
-impl Default for SessionConf {
-    fn default() -> Self {
-        Self {
-            security_audit_json: false,
-            logpath: None,
-            session_id: String::new(),
-            username: String::new(),
-            last_reason: None,
-        }
-    }
 }
 
 impl SessionConf {
@@ -708,9 +696,11 @@ mod tests {
         let path = PathBuf::from("/tmp/lshell-rs-p4-must-not-exist.log");
         let _ = std::fs::remove_file(&path);
         // Disabled: must not even create the file (any build).
-        let mut off = SessionConf::default();
-        off.security_audit_json = false;
-        off.logpath = Some(path.clone());
+        let off = SessionConf {
+            security_audit_json: false,
+            logpath: Some(path.clone()),
+            ..Default::default()
+        };
         log_command_event(&off, "ls", true, "ok", None).unwrap();
         assert!(!path.exists());
         // Default build (flag OFF): even an enabled conf never touches disk.
@@ -724,15 +714,26 @@ mod tests {
     #[cfg(feature = "cutover")]
     #[test]
     fn cutover_emission_appends_exact_bytes_with_newline() {
-        let dir = std::env::temp_dir().join("lshell_rs_p4_emit_test");
+        // Unique, unpredictable dir under the gitignored target dir (semgrep
+        // temp-dir rule): never a fixed name in the shared /tmp.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test-tmp")
+            .join(format!("lshell_rs_p4_emit_test_{}_{}", std::process::id(), nanos));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("audit.log");
-        let _ = std::fs::remove_file(&path);
-        let mut conf = SessionConf::default();
-        conf.security_audit_json = true;
-        conf.logpath = Some(path.clone());
-        conf.session_id = "s-42".to_string();
-        conf.username = "ceo".to_string();
+        let conf = SessionConf {
+            security_audit_json: true,
+            logpath: Some(path.clone()),
+            session_id: "s-42".to_string(),
+            username: "ceo".to_string(),
+            ..Default::default()
+        };
         let _guard = clean_env();
         log_command_event(&conf, "ls -la", true, "rule ls allowed", None).unwrap();
         let bytes = std::fs::read(&path).unwrap();

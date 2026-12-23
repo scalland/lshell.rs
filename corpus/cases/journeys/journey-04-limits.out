@@ -1,0 +1,8 @@
+You are in a limited shell.
+Type '?' or 'help' to get the list of allowed commands
+sam:~$ rm journey-violation-one
+lshell: forbidden command: "rm"
+lshell: warning: 0 violations remaining before session termination
+sam:~$ rm journey-violation-two
+lshell: forbidden command: "rm"
+lshell: session terminated: warning limit exceeded
