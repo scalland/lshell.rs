@@ -1,0 +1,3 @@
+# cargo-fuzz build outputs and crash artifacts — never commit these.
+target/
+artifacts/

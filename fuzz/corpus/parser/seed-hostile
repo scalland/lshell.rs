@@ -1,0 +1,1 @@
+echo a & & ls; a > b > c; echo hi >/tmp/out 2>&1; echo naïve; echo $'\x7f'; a &&& b; |ls; ls;

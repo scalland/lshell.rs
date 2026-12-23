@@ -1,0 +1,57 @@
+[package]
+name = "lshell-rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+# cargo-fuzz workspace (D-T5, card D7): isolated from the main workspace so
+# the root gates (`cargo build`, `cargo clippy --all-targets`) never see the
+# fuzz targets; build/run them with `cargo +nightly fuzz ...` from this dir.
+
+[package.metadata]
+cargo-fuzz = true
+
+# Time-boxed invocations (card D7 acceptance; long campaigns live in the
+# nightly CI job, D9). NOTE: this libfuzzer-sys build (0.4.13) does not
+# recognize `-fuzztime` (verified via -help=1); the equivalent 5-minute
+# time-box flag here is `-max_total_time=300`, which bounds the whole
+# run — the invocation documented in decisions.md as "-fuzztime=5m":
+#
+#   cd fuzz
+#   cargo +nightly fuzz run parser     -- -max_total_time=300
+#   cargo +nightly fuzz run authorizer -- -max_total_time=300
+#
+# or, from the repo root:
+#
+#   cargo +nightly fuzz run parser     -- -max_total_time=300
+#   cargo +nightly fuzz run authorizer -- -max_total_time=300
+#
+# Nightly-job invocation for D9 (same targets, longer campaign):
+#
+#   cargo +nightly fuzz run parser     -- -max_total_time=86400
+#   cargo +nightly fuzz run authorizer -- -max_total_time=86400
+#
+# A fuzz finding in the authorizer target is a potential security bypass
+# (G3): treat any crash/timeout there as a release blocker.
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lshell_rs = { path = ".." }
+
+# Empty `[workspace]` detaches this package from any parent workspace.
+[workspace]
+
+[[bin]]
+name = "parser"
+path = "fuzz_targets/parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "authorizer"
+path = "fuzz_targets/authorizer.rs"
+test = false
+doc = false
+bench = false
