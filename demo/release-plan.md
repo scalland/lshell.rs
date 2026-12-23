@@ -1,0 +1,89 @@
+# Release plan — lshell.rs port (run 20261223-141009)
+
+Integration branch: `tech-team/20261223-141009-port-https-github-com-ghantoos`
+Port source: upstream lshell 0.11.1, tag `0.11.1`, commit `eb1b1362cf4fa75623b054e9a0a9f01b6c9dbbcf` (pinned, `corpus/manifest.toml`).
+License: GPL-3.0-or-later (derivative of GPL upstream, D-T2).
+
+---
+
+## Phase 1 — Skeleton crate builds warning-free with module stubs; upstream 0.11.1 pinned and corpus manifest recorded
+
+### What this release adds
+- Crate `lshell_rs` v0.11.1: lib + bin, binary artifact renamed to `lshell.rs` by the
+  documented build step; module stubs mirroring upstream 1:1 (`parser`, `authorizer`,
+  `executor`, `builtins`, `shellcmd`, `audit`, `variables`, `config::{parse,resolve}`,
+  `flag`). No behaviour beyond a version banner (`lshell.rs 0.11.1`, exit 0).
+- Pinned dependencies per D-T3 (shlex 2.0.1, rustyline 19.0.0, nix 0.32.0, regex 1.13.2,
+  tracing 0.1, tracing-subscriber 0.3), `Cargo.lock` committed, toolchain pinned
+  (`rust-toolchain.toml`).
+- Upstream source pinned at `orig/lshell` (tag 0.11.1) via `scripts/pin_upstream.sh`;
+  parity corpus manifest recorded in `corpus/manifest.toml` (porting commit, recording
+  environment, license authority, corpus exclusions: `hardeninit`, `systemsetup`).
+- Feature flag `cutover` declared in `Cargo.toml`, **off by default** (D-T6).
+- Verified at release-readiness: `cargo build --locked` and `cargo build --locked
+  --features cutover` both succeed; release artifact `target/release/lshell.rs` (446064 B,
+  integration build by test-lead at commit 710872f) runs and prints only the version
+  banner — the flag-off state. No setuid/setgid/capability/privilege machinery anywhere
+  in `src/`; the binary runs as the invoking user (least privilege).
+
+### How to deploy without releasing (flag off)
+The flag state is asserted here: **`cutover` is OFF in the default build.** Nothing to
+deploy yet — the crate is a skeleton; the default build/run exhibits flag-off behaviour
+(version banner only, exit 0). Deployment of any behaviour happens only when the gated
+modules land (phases 3–5) and the CEO chooses cut-over (`cutover switch|hold`). Until
+then the binary must not be installed as a login shell.
+
+### Canary / blue-green steps (two-slot entry-point swap)
+No Kubernetes/service mesh here — the delivery unit is a shell binary swapped into
+`/etc/passwd`/ssh forced-command position. Two-slot plan:
+
+1. **Slot A (current, safe):** system `lshell` (Python original, tag 0.11.1) stays the
+   login shell for every user. This slot is never touched before CEO cut-over.
+2. **Canary (one account, after cut-over is approved):**
+   - Install `target/release/lshell.rs` to `/usr/local/bin/lshell.rs` (mode 0755, owned
+     root, no setuid).
+   - Point exactly one canary account's login shell (or ssh forced-command) at
+     `lshell.rs` via the `cutover` env/feature path.
+   - Observe the canary session: parity behaviour, audit log lines (format check), no
+     crashes, startup latency (hyperfine record < 100 ms).
+3. **Blue-green cutover:** rename original entry `lshell` → `lshell.orig` (keep in
+   place), symlink/copy `lshell.rs` into the `lshell` slot; green = new binary serving.
+   Never switch the root/admin or production service accounts before the canary passes.
+4. **Rollback (automatic trigger or manual):** swap the slots back — restore
+   `lshell.orig` to the `lshell` entry (or repoint the canary account). Rollback is a
+   single rename; the original binary is never deleted. No data migration exists, so
+   rollback is instantaneous.
+
+### SLO checks that trigger rollback
+- Any audit-log format divergence from the recorded original during the canary →
+  rollback (parity is a release blocker; security sensitivity HIGH).
+- Any panic, crash, or clean-exit violation on the canary → rollback.
+- Startup/prompt latency p95 > 100 ms or > recorded Python lshell mean → rollback and
+  re-profile (Q24 budget).
+- Any command-filtering verdict mismatch (allow/deny) on the canary → immediate
+  rollback; this is a security failure, not a UX bug.
+
+### Dashboards / alerts to watch
+- None yet: this is a CLI binary with no service surface (no metrics/tracing endpoints,
+  per matrix Q27 decision). Watch instead: canary session transcripts, `lshell.rs`
+  exit codes, audit log lines (byte-diff against the recorded original), and hyperfine
+  startup results. Add real dashboards only if a service surface ever appears.
+
+### Flag-removal follow-up
+- Card noted (post-cut-over): remove the `cutover` feature gate and the flag env check
+  once the CEO has decided `cutover switch`, making the Rust binary the unconditional
+  behaviour. Until that card ships, the kill switch is simply "keep the flag off" /
+  swap the two-slot entry back to `lshell.orig`.
+
+### Release-stage gate verification (this phase)
+- **Q25 deploy-release-decoupling — pass.** `cutover` feature exists in `Cargo.toml`,
+  off by default; default build and `--features cutover` build both compile; default run
+  exhibits flag-off behaviour; kill switch = keep flag; removal card noted above.
+- **Q26 progressive-delivery — pass.** Two-slot swap runbook above; no real login shell
+  switches before CEO cut-over; rollback = swap back (single rename).
+- **Q27 observability — fail (gap).** `src/audit.rs` is a stub; no audit/JSON log lines
+  are produced yet, so the required evidence (lshell.rs sample audit lines diffed
+  against the original) cannot exist until the audit module is ported (phase 3/5).
+- **Q15 infra-runtime-defenses — N/A per matrix.** No infrastructure, service, or
+  deployment config for a CLI binary; least-privilege posture verified in code (no
+  setuid/root machinery; runs as invoking user).
