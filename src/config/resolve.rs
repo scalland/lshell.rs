@@ -1562,4 +1562,42 @@ warning_counter : 2\n";
         let r = resolve(&raw, &ctx("alice", &[])).unwrap();
         assert!(r.policy.forbidden.is_empty());
     }
+
+    // ------------------------------------------------------------------
+    // Throughput bench (P5 benchmark gate): resolve() over the EX01
+    // precedence fixture, 10k iterations. Run with:
+    //   cargo test --lib --release -- --ignored benchmark
+    // Python-side counterpart in the parity report (/tmp/p5-parity).
+    // ------------------------------------------------------------------
+    #[test]
+    #[ignore]
+    fn benchmark_resolve_throughput() {
+        let text = "[default]\n\
+allowed : ['ls']\n\
+forbidden : [';']\n\
+warning_counter : 2\n\
+\n\
+[grp:ops]\n\
+allowed : + ['cat']\n\
+forbidden : + ['|']\n\
+\n\
+[alice]\n\
+allowed : + ['echo ok'] - ['ls']\n";
+        let raw = parse_config("<conf>", text).unwrap();
+        let c = ctx("alice", &["ops"]);
+        let start = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..10_000 {
+            let r = resolve(&raw, &c).unwrap();
+            acc += r.policy.allowed.len();
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "BENCH resolve() x10000: {:?} total, {:?}/op (acc={})",
+            elapsed,
+            elapsed / 10_000,
+            acc
+        );
+        assert!(acc > 0);
+    }
 }
