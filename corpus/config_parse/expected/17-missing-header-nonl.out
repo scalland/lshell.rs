@@ -1,0 +1,2 @@
+ERR	MissingSectionHeader
+M	File contains no section headers.\nfile: '17-missing-header-nonl.conf', line: 1\n'oops'

@@ -1,0 +1,2 @@
+ERR	Parsing
+M	Source contains parsing errors: '19-two-bad-lines.conf'\n\t[line  2]: 'bad one\\n'\n\t[line  3]: 'bad two\\n'

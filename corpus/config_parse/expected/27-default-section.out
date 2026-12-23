@@ -1,0 +1,5 @@
+OK
+S	global
+I	prompt	$
+I	scp	1
+D	prompt	$
