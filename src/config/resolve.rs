@@ -480,6 +480,19 @@ fn parse_value(value: &str, key: &str) -> Result<Parsed, ResolveError> {
     )))
 }
 
+/// Stable `list(set(...))` dedup: keep first occurrence, drop later
+/// duplicates. Python's set() order is process-nondeterministic; the port
+/// uses stable first-occurrence order (parity criterion: membership).
+fn dedup_list_keys(out: &mut Vec<String>) {
+    let mut deduped: Vec<String> = Vec::with_capacity(out.len());
+    for item in out.drain(..) {
+        if !deduped.contains(&item) {
+            deduped.push(item);
+        }
+    }
+    *out = deduped;
+}
+
 /// Enforce "must be a list" + "list entries must be strings" + DEDUP.
 fn checked_list(parsed: Parsed, key: &str) -> Result<Vec<String>, ResolveError> {
     let entries = match parsed {
@@ -495,16 +508,9 @@ fn checked_list(parsed: Parsed, key: &str) -> Result<Vec<String>, ResolveError> 
     }
     // Upstream dedups (`list(set(...))`, DEDUP_LIST_KEYS) inside EVERY
     // parse_config_value call — merge time included — so the port dedups
-    // here too. Python's set() order is process-nondeterministic; the port
-    // uses stable first-occurrence order (parity criterion: membership).
+    // here too.
     if DEDUP_LIST_KEYS.contains(&key) {
-        let mut deduped: Vec<String> = Vec::with_capacity(out.len());
-        for item in out {
-            if !deduped.contains(&item) {
-                deduped.push(item);
-            }
-        }
-        out = deduped;
+        dedup_list_keys(&mut out);
     }
     Ok(out)
 }
@@ -738,6 +744,13 @@ fn minusplus(
             }
         }
     };
+    // Upstream re-parses the stored list through parse_config_value at the
+    // START of every +/- operation, and parse_config_value applies
+    // `list(set(...))` dedup for DEDUP_LIST_KEYS — so the stored list is
+    // always deduplicated before the +/- applies. Reproduce that here.
+    if DEDUP_LIST_KEYS.contains(&key) {
+        dedup_list_keys(&mut current);
+    }
     if key == "path" {
         while current.len() < 2 {
             current.push(String::new());
