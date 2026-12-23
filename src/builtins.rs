@@ -659,7 +659,7 @@ fn strftime_utc(fmt: &str, now: i64) -> String {
         if h == 0 {
             12
         } else {
-            h as u32
+            h
         }
     };
     let mut out = String::new();
@@ -970,10 +970,8 @@ fn print_history_file(
             return 1;
         }
     };
-    let mut i = 1;
-    for item in split_lines_keep_end(&text) {
-        let _ = write!(out, "{i}:  {item}");
-        i += 1;
+    for (idx, item) in split_lines_keep_end(&text).into_iter().enumerate() {
+        let _ = write!(out, "{}:  {item}", idx + 1);
     }
     0
 }
@@ -1465,7 +1463,6 @@ fn is_assignment_word(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     // Env-mutating tests must not race each other (cargo test runs them in
     // parallel threads); same pattern as the flag module's ENV_LOCK.
@@ -1698,17 +1695,17 @@ mod tests {
         // '/' allow loses to '/var' + '/var/log' deny on specificity.
         assert!(!is_path_allowed(
             "/var/log/syslog",
-            &[root.clone()],
+            std::slice::from_ref(&root),
             &[var.clone(), varlog.clone()]
         ));
-        assert!(!is_path_allowed("/var", &[root.clone()], &[var.clone()]));
+        assert!(!is_path_allowed("/var", std::slice::from_ref(&root), std::slice::from_ref(&var)));
         // A deeper allow beats a shallower deny.
-        assert!(is_path_allowed("/var/log/x", &[varlog.clone()], &[var.clone()]));
+        assert!(is_path_allowed("/var/log/x", std::slice::from_ref(&varlog), std::slice::from_ref(&var)));
         // Empty allow-list: unrestricted unless denied.
         assert!(is_path_allowed("/etc", &[], &[]));
         assert!(!is_path_allowed("/etc", &[], &[PathBuf::from("/etc")]));
         // No matching allow → denied.
-        assert!(!is_path_allowed("/opt", &[var.clone()], &[]));
+        assert!(!is_path_allowed("/opt", std::slice::from_ref(&var), &[]));
     }
 
     // -- cmd_lpath / cmd_lsudo ----------------------------------------------
@@ -1716,9 +1713,11 @@ mod tests {
     #[test]
     fn lpath_output_and_retcode() {
         let _cwd = lock_cwd();
-        let mut conf = Conf::default();
-        conf.path_allow = "/tmp|/usr".to_string();
-        conf.path_deny = "/tmp/x".to_string();
+        let conf = Conf {
+            path_allow: "/tmp|/usr".to_string(),
+            path_deny: "/tmp/x".to_string(),
+            ..Default::default()
+        };
         let mut out = buf();
         let ret = cmd_lpath(&conf, &mut out);
         let text = String::from_utf8(out).unwrap();
@@ -1773,8 +1772,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lshell-p8-hist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut conf = Conf::default();
-        conf.history_file = dir.join("hist");
+        let conf = Conf {
+            history_file: dir.join("hist"),
+            ..Default::default()
+        };
         let history: Vec<String> = vec!["cmd1".into(), "cmd2".into()];
         let mut logs = Vec::new();
         let mut out = buf();
@@ -1794,9 +1795,11 @@ mod tests {
 
     #[test]
     fn history_write_failure_warns() {
-        let mut conf = Conf::default();
         // A directory path: write fails (IsADirectoryError upstream).
-        conf.history_file = std::env::temp_dir();
+        let conf = Conf {
+            history_file: std::env::temp_dir(),
+            ..Default::default()
+        };
         let mut logs = Vec::new();
         let mut out = buf();
         let ret = cmd_history(&conf, &["x".to_string()], &mut logs, &mut out);
@@ -1949,9 +1952,11 @@ mod tests {
         let (root, home) = cd_sandbox();
         let saved = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home.clone();
-        conf.oldpwd = home.clone();
+        let mut conf = Conf {
+            home_path: home.clone(),
+            oldpwd: home.clone(),
+            ..Default::default()
+        };
 
         let mut out = buf();
         assert_eq!(cmd_cd("dir", &mut conf, &mut out), 0);
@@ -1974,9 +1979,10 @@ mod tests {
         let (root, home) = cd_sandbox();
         let saved = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home;
-
+        let mut conf = Conf {
+            home_path: home,
+            ..Default::default()
+        };
         let mut out = buf();
         let ret = cmd_cd("no-such-dir", &mut conf, &mut out);
         assert_eq!(ret, 2);
@@ -1997,9 +2003,11 @@ mod tests {
         let (root, home) = cd_sandbox();
         let saved = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home.clone();
-        conf.oldpwd = root.join("dir");
+        let mut conf = Conf {
+            home_path: home.clone(),
+            oldpwd: root.join("dir"),
+            ..Default::default()
+        };
 
         let mut out = buf();
         assert_eq!(cmd_cd("-", &mut conf, &mut out), 0);
@@ -2014,9 +2022,11 @@ mod tests {
         let _cwd = lock_cwd();
         let (root, home) = cd_sandbox();
         let saved = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&root.join("dir")).unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home.clone();
+        std::env::set_current_dir(root.join("dir")).unwrap();
+        let mut conf = Conf {
+            home_path: home.clone(),
+            ..Default::default()
+        };
 
         let mut out = buf();
         assert_eq!(cmd_cd("", &mut conf, &mut out), 0);
@@ -2032,8 +2042,10 @@ mod tests {
         let (root, home) = cd_sandbox();
         let saved = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home.clone();
+        let mut conf = Conf {
+            home_path: home.clone(),
+            ..Default::default()
+        };
 
         // Quoted target.
         let mut out = buf();
@@ -2059,8 +2071,10 @@ mod tests {
         std::env::set_current_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("dga")).unwrap();
         std::fs::create_dir_all(root.join("dgb")).unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home;
+        let mut conf = Conf {
+            home_path: home,
+            ..Default::default()
+        };
 
         // "d*" (find → 2, truthy): glob branch runs, first sorted dir wins.
         let mut out = buf();
@@ -2079,8 +2093,10 @@ mod tests {
         let saved = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("xga")).unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home;
+        let mut conf = Conf {
+            home_path: home,
+            ..Default::default()
+        };
 
         let mut out = buf();
         let ret = cmd_cd("*ga", &mut conf, &mut out);
@@ -2101,8 +2117,10 @@ mod tests {
         let saved = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
         std::fs::write(root.join("afile"), b"x").unwrap();
-        let mut conf = Conf::default();
-        conf.home_path = home;
+        let mut conf = Conf {
+            home_path: home,
+            ..Default::default()
+        };
 
         let mut out = buf();
         let ret = cmd_cd("afile", &mut conf, &mut out);
@@ -2364,9 +2382,11 @@ mod tests {
         let _guard = lock_env();
         std::env::remove_var("LPS1");
         let home = PathBuf::from("/home/p8user");
-        let mut conf = Conf::default();
-        conf.prompt = "p".into();
-        conf.home_path = home.clone();
+        let conf = Conf {
+            prompt: "p".into(),
+            home_path: home.clone(),
+            ..Default::default()
+        };
         let symbol = if unsafe { nix::libc::geteuid() } == 0 { "# " } else { "$ " };
 
         // Path == home → "~".
@@ -2400,8 +2420,10 @@ mod tests {
     #[test]
     fn getpromptbase_lps1_and_substitutions() {
         let _guard = lock_env();
-        let mut conf = Conf::default();
-        conf.prompt = "%u@%h".into();
+        let conf = Conf {
+            prompt: "%u@%h".into(),
+            ..Default::default()
+        };
         std::env::set_var("LPS1", "PS1SET");
         assert_eq!(getpromptbase(&conf), "PS1SET");
         std::env::remove_var("LPS1");
