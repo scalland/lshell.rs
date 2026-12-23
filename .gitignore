@@ -3,3 +3,4 @@ orig/
 .tt-worktrees/
 /target
 .venv-upstream/
+.lhistory
