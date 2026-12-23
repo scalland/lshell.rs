@@ -1,0 +1,28 @@
+Benchmark 1: lshell.rs (flag-on) startup (100 runs)
+                mean     ±       σ          min     …     max
+  Wall Time      2.8 ms  ±     0.3 ms       2.4 ms  …     4.0 ms
+  Memory         3.1 MiB ±     0.1 MiB      3.0 MiB …     3.3 MiB
+ 
+Benchmark 2: lshell.rs (flag-on) 10 cmds (100 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     33.9 ms  ±     3.7 ms      27.5 ms  …    46.1 ms         +1095.3%  (12.0x slower)
+  Memory         3.5 MiB ±     0.0 MiB      3.4 MiB …     3.5 MiB          +10.7%
+ 
+Benchmark 3: python lshell startup (100 runs)
+                mean     ±       σ          min     …     max
+  Wall Time     71.4 ms  ±     9.2 ms      61.2 ms  …   135.8 ms         +2415.6%  (25.2x slower)
+  Memory        17.7 MiB ±     0.2 MiB     16.9 MiB …    18.1 MiB         +462.0%  (5.6x more)
+ 
+Benchmark 4: python lshell 10 cmds (100 runs)
+                mean     ±       σ          min     …     max
+  Wall Time    124.6 ms  ±    10.3 ms     104.9 ms  …   158.5 ms         +4288.5%  (43.9x slower)
+  Memory        17.7 MiB ±     0.2 MiB     16.8 MiB …    18.2 MiB         +462.9%  (5.6x more)
+ 
+
+== D8 SLO evaluation ==
+startup  rust    2.84 ms   python   71.41 ms
+10 cmds  rust   33.93 ms   python  124.58 ms
+per-cmd  rust    3.11 ms   python    5.32 ms
+startup  <= python mean : PASS
+overhead <= python      : PASS
+D8 verdict: PASS
