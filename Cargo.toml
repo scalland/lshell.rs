@@ -1,0 +1,33 @@
+[package]
+name = "lshell_rs"
+version = "0.11.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Pure-Rust port of lshell 0.11.1 (restricted shell); the user-facing binary artifact is renamed to lshell.rs by the documented build step"
+repository = "https://github.com/ghantoos/lshell"
+authors = ["lshell.rs port"]
+
+# Cargo rejects '.' in package and binary names; the user-facing artifact
+# target/release/lshell_rs is renamed to target/release/lshell.rs by the
+# build step documented in the quality-matrix build notes.
+[[bin]]
+name = "lshell_rs"
+path = "src/main.rs"
+
+# D-T6: the port ships behind this flag, off by default, until the CEO's
+# cut-over decision. Behaviour changes gated on it stay off in default builds.
+[features]
+cutover = []
+
+# Pinned crates per D-T3 (decisions.md).
+[dependencies]
+shlex = "=2.0.1"
+rustyline = "=19.0.0"
+nix = "=0.32.0"
+regex = "=1.13.2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Property-based testing (D-T3, test-only).
+[dev-dependencies]
+proptest = "=1.12.0"
