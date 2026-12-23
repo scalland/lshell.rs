@@ -35,13 +35,14 @@ fn sandbox(tag: &str) -> PathBuf {
 }
 
 fn ctx(root: &Path) -> Context {
-    let mut ctx = Context::default();
-    ctx.conf = Conf {
-        home_path: root.join("home"),
-        history_file: root.join("history.txt"),
-        ..Conf::default()
-    };
-    ctx
+    Context {
+        conf: Conf {
+            home_path: root.join("home"),
+            history_file: root.join("history.txt"),
+            ..Conf::default()
+        },
+        ..Context::default()
+    }
 }
 
 fn run(
