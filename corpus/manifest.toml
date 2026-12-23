@@ -24,7 +24,7 @@ pin_script = "scripts/pin_upstream.sh"
 host = "this host (Tech Team run machine)"
 os = "linux"
 python_version = "3.12.3"
-oracle = "upstream pytest suite (526 tests) must run green before recording"
+oracle = "upstream pytest suite (403 tests at tag 0.11.1) must run green before recording; 400 run green and 3 completion tests hardwired to a runner's live home directory are deselected as a documented parity gap (escalation E1, PM-resolved Option A)"
 recorded_at = "2026-12-23"
 
 [license]
