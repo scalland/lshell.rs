@@ -19,11 +19,12 @@ path = "src/main.rs"
 [features]
 cutover = []
 
-# Pinned crates per D-T3 (decisions.md).
+# Pinned crates per D-T3 (decisions.md). The executor (P7) needs nix's
+# process/signal/resource wrappers (fork/exec/wait, signalfd, setrlimit).
 [dependencies]
 shlex = "=2.0.1"
 rustyline = "=19.0.0"
-nix = "=0.32.0"
+nix = { version = "=0.32.0", features = ["process", "signal", "resource"] }
 regex = "=1.13.2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
