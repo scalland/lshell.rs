@@ -1,0 +1,24 @@
+{
+  "_note": "THIN POINTER (D5, round-3 review): the single source of truth for the pinned porting commit, recording environment, license position and the hardeninit/systemsetup corpus exclusions is corpus/manifest.toml. This file deliberately duplicates none of that metadata (so it cannot drift); it records only harness-level fields for tests/parity/run_corpus.sh.",
+  "harness": "tests/parity/run_corpus.sh",
+  "metadata_source": "corpus/manifest.toml",
+  "cases_dir": "corpus/cases",
+  "case_counts": {
+    "total": 6,
+    "by_dir": {
+      "corpus/cases/journeys": 6
+    },
+    "note": "Counts at D5 time; the harness discovers cases recursively at runtime and the printed executed-vs-total table is authoritative per run."
+  },
+  "replay": {
+    "binary": "target/release/lshell_rs",
+    "build_command": "cargo build --release --features cutover",
+    "flag_env": "LSHELL_CUTOVER=1",
+    "flag_note": "D-T6 gate: compile-time cutover feature AND the LSHELL_CUTOVER env export (defined by the flag module, D3). run_corpus.sh builds and exports both itself; a flag-off stub run can never be counted as parity (stub-guard probe + byte-diff).",
+    "per_child_env": "fresh temp dir as HOME and cwd; SSH_CLIENT/SSH_TTY/SSH_CONNECTION/SSH_ORIGINAL_COMMAND/LSHELL_ARGS/LSHELL_SESSION_ID/LPS1 removed (same convention as corpus/record_journeys.py)",
+    "transcript_comparison": "raw PTY bytes, byte-for-byte vs <id>.out (CR/LF and prompt included, no normalization)",
+    "exit_status_comparison": true,
+    "default_case_timeout_seconds": 10
+  },
+  "parity_claim": "Covers EXECUTED cases only (port-track note); unexecuted cases are visible in the harness's executed-vs-total table."
+}
