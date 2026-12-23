@@ -1,0 +1,105 @@
+# Phase 4 release-readiness evidence — VP Engineering (2026-12-23)
+
+Branch: tech-team/20261223-141009-port-https-github-com-ghantoos, HEAD add2f71.
+Build hand-off: recorded integration build (test-lead, 19:04, commit add2f71,
+`cargo build --release`, 446488 B). A fresh default `cargo build --release` at
+this HEAD reproduces the artifact byte-for-byte (446488 B, sha256
+6f6c13d301a6bf2ec47c852ec63cf327c9ffb20c36ae46c9bd766b4d2025b4bc; `cmp`
+IDENTICAL against target/release/lshell.rs). Observation: the board-recorded
+digest (e59cd4a4...) does not match the file's sha256 although size and bytes
+match — hash-input difference in the recorder, not an artifact drift; content
+is deterministic across rebuilds.
+
+## Q25 deploy-release-decoupling — PASS
+- `cutover` feature declared in Cargo.toml, OFF by default (D-T6). Two-half
+  gate in src/flag.rs (compile-time feature AND env LSHELL_CUTOVER
+  present-and-non-empty).
+- Live default-build run: `./target/release/lshell.rs` -> prints only
+  `lshell.rs 0.11.1`, exit 0 — flag-off behaviour.
+- Live default-build run WITH env set: `LSHELL_CUTOVER=1` -> still banner-only,
+  exit 0. A default build can never be enabled by the environment.
+- Live cutover build (`cargo build --release --locked --features cutover`,
+  artifact kept at /tmp/lshell-cutover, 907896 B):
+  * feature on, env UNSET -> banner-only, exit 0 (both halves required).
+  * feature on, env SET -> interactive restricted shell runs end-to-end:
+    INTRO banner ("You are in a limited shell..."), `<user>:~$` prompt,
+    `ls` executes, `rm` refused with `lshell: forbidden character: "rm"` +
+    `lshell: warning: 2 violations remaining before session termination`,
+    `exit` -> clean exit 0. Missing/invalid config -> clean error exits (1),
+    no panics.
+- Kill switch = keep the flag (unset env / build without the feature);
+  flag-removal card noted post-cut-over in demo/release-plan.md.
+
+## Q26 progressive-delivery — PASS
+- Two-slot entry-point swap runbook present in demo/release-plan.md
+  (phase sections 1-4): Slot A (Python original, tag 0.11.1) stays the login
+  shell; post-approval canary = one account; blue-green = rename `lshell` ->
+  `lshell.orig`, install `lshell.rs`; rollback = single rename back; original
+  never deleted. Nothing was deployed by VP Engineering; no real login shell
+  switches before the CEO's `cutover` decision.
+
+## Q27 observability — FAIL (gap)
+Matrix evidence requirement: "sample audit log lines from lshell.rs diffed
+against the original's recorded lines", captured while the app runs.
+- Live run of the ORIGINAL (pinned 0.11.1, .venv-upstream python 3.12) with
+  security_audit_json=1 ([global]), logpath=<dir>, loglevel=2: emits ECS
+  JSON audit lines, e.g. (captured /tmp/lshell-audit-dir/sam.log):
+  {"@timestamp": "2026-12-23T13:42:11.671Z", "ecs.version": "8.11.0",
+  "log.level": "critical", "message": "lshell: forbidden character: \"rm\"",
+  "session.id": "fdb8687d0c88472693d25f46a8dc3c4d", "source.ip": "127.0.0.1",
+  "user.name": "sam"}
+- Live run of the PORT cutover build with an equivalent enabled config
+  (security_audit_json=1, logpath set): emits NOTHING — zero bytes in the
+  log target. Root cause: `audit::log_security_event`/`log_command_event`
+  have no call sites outside src/audit.rs itself (grep over src/ confirms);
+  the shellcmd loop never wires audit emission.
+- Secondary divergence: the port's emission path treats `logpath` as the log
+  FILE, while upstream treats it as a DIRECTORY and writes
+  `<logpath>/<logfilename|user>.log`, gated on loglevel > 0 (checkconfig.py
+  lines 264-295). Even if wired, emission semantics would not match upstream.
+- The byte-exact formatter itself is sound (phases 2-3 evidence; audit unit
+  suites green incl. the cutover live-emission byte test), and there are no
+  metrics/tracing endpoints (CLI binary, per decisions.md) — but the running
+  app produces no structured log lines at all, so the release artifact does
+  not "really work" for observability. Remediation belongs with the phase-5
+  operational-tracing card (D10): wire audit emission into the session loop
+  with upstream's directory+logfilename+loglevel semantics, then re-run this
+  check.
+
+## Q15 infra-runtime-defenses — N/A per matrix (verified anyway)
+- Matrix Q15 applies=false: no infrastructure, service, network or deployment
+  config for this CLI binary; no deploy configs exist to check for
+  least privilege.
+- Least privilege in the delivery artifact: target/release/lshell.rs mode
+  0775, NO setuid/setgid bits, owned by the invoking user, runs as that
+  user; no root/privilege/capability machinery in src/ (executor uses plain
+  fork/execvp/setsid; the authorizer only filters sudo as a command).
+
+## Additional release-readiness findings (not release-gate ids; fix before cutover)
+1. FLAKY TEST SUITE — `cargo test` is not deterministic. Observed over 6
+   cutover-config lib runs: 2 runs failed one config::resolve test
+   (all_expansion_with_fixed_path / path_appends_home_path, temp-dir
+   NotFound / missing X_OK entry); over 4 default-config full runs: 2 runs
+   failed (same class + proptest parse_is_total_never_panics).
+   - Race: builtins tests mutate the process-wide cwd (std::env::set_current_dir)
+     while config::resolve tests build temp dirs from std::env::current_dir()
+     (src/config/resolve.rs:1130-1145); a concurrent delete/chdir removes the
+     directory mid-test. Also seen: "shell-init: error retrieving current
+     directory: getcwd: cannot access parent directories".
+   - Deterministic property violation: parse("#") returns Ok with one segment
+     carrying ZERO tokens, violating "segment must have words" in
+     tests/proptest_props.rs:118 (reproduced directly against the release
+     rlib: "#", " #", "# ", "  #  " all -> Ok, tokens=[[]]). Runtime is
+     unaffected (shellcmd ignores '#' lines before parse, matching upstream
+     onecmd), but the unit-tests determinism criterion is not met.
+   - Impact: gates Q2/Q6 (card stage, marked pass) are not reproducible on
+     rerun; a red-then-green CI signal cannot be trusted until fixed.
+     Suggested fixes: serialise cwd-touching tests (extend the existing
+     lock_cwd() to all chdir tests and make temp_dir independent of cwd,
+     e.g. std::env::temp_dir()), and either treat comment-only lines as
+     ParseError::Empty in parse() or relax the property to match the verified
+     upstream contract.
+2. The journey/parity corpus never enables security_audit_json live, so the
+   recorded parity claim does not cover audit emission — consistent with the
+   Q27 fail above; extend the corpus with an audit-enabled case when D10
+   wires emission.

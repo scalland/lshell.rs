@@ -251,3 +251,106 @@ then the kill switch is "keep the flag off" / swap the two-slot entry back to
   or deployment config for this CLI binary; least-privilege posture verified
   in the artifact: mode 0775, no setuid/setgid bits, runs as the invoking
   user, no privilege machinery in `src/`.
+
+---
+
+## Phase 4 — Interactive restricted shell works end-to-end behind the flag; robustness suite proves no panics
+
+### What this release adds
+- **Interactive restricted shell (P10) merged on the integration branch**
+  (HEAD `add2f71`): `src/shellcmd.rs` — the full session loop (INTRO banner,
+  `<user>:~$` prompt, cooked-mode line reading, exit/quit/EOF, help, parse →
+  verdict → path-check → builtin/executor wiring, counted warning counter
+  with session termination, timer, history, Ctrl-C parity, faithful
+  `expand_shell_wildcards`). File-level `#![cfg(feature = "cutover")]`:
+  default builds contain no session code at all.
+- **Robustness suite (D4)**: hostile input through config parse, parser and
+  authorizer — zero panics, clean upstream-matching errors
+  (`tests/robustness.rs`, 30 tests green).
+- **Flag wiring (`main.rs`)**: `run_main` runs only when `flag::is_enabled()`
+  (compile-time `cutover` feature AND env `LSHELL_CUTOVER`); the call site is
+  compiled out entirely in default builds.
+- Build hand-off verified: fresh default `cargo build --release` at HEAD
+  reproduces the recorded artifact byte-for-byte (446488 B, sha256
+  `6f6c13d3…`; see the digest-recorder observation in
+  `demo/phase4-release-evidence.txt`).
+
+### How to deploy without releasing (flag off)
+Flag state asserted for this phase, verified live: **`cutover` is OFF in the
+default build.** Default artifact runs banner-only (`lshell.rs 0.11.1`, exit
+0) — and stays banner-only even with `LSHELL_CUTOVER` exported (a default
+build can never be enabled). The cutover build requires BOTH halves:
+feature-only still runs banner-only; only feature+env enters the interactive
+loop. Kill switch = keep the flag off (unset the env var, or rebuild without
+the feature). The binary must still not be installed as a login shell before
+the CEO's `cutover` decision.
+
+### Canary / blue-green steps (two-slot entry-point swap)
+Unchanged from phases 1–3 and re-confirmed for this phase: Slot A (Python
+original `lshell`, tag 0.11.1) stays the login shell for every user and is
+never touched before CEO cut-over. Post-approval only: install
+`target/release/lshell.rs` (cutover-feature build) to `/usr/local/bin/lshell.rs`
+(0755, root-owned, no setuid), point exactly one canary account at it (with
+`LSHELL_CUTOVER=1`), observe parity/audit/latency, then blue-green swap the
+`lshell` entry (rename original → `lshell.orig`, symlink the new binary).
+Rollback = single rename back; the original is never deleted. **Before any
+canary: close the Q27 gap below (audit emission unwired) and the flaky-test
+finding — a canary session of this build would produce no security audit
+lines.**
+
+### SLO checks that trigger rollback
+Same canary triggers, all still binding:
+- Any audit-log line diverging from the pinned original's byte format →
+  rollback (parity is a release blocker; security sensitivity HIGH).
+- Any allow/deny verdict mismatch → immediate rollback (security failure).
+- Any panic/crash or clean-exit violation on hostile input → rollback.
+- Startup/prompt latency p95 > 100 ms or worse than recorded Python lshell
+  mean → rollback and re-profile (Q24 budget; recorded port time-to-prompt
+  3.7 ms vs original 59.1 ms mean).
+
+### Dashboards / alerts to watch
+None — CLI binary, no service surface, no metrics/tracing endpoints
+(decisions.md). Watch: canary session transcripts, exit codes, audit log
+lines byte-diffed against the recorded original, hyperfine startup results.
+Note for the canary: until the Q27 remediation ships, the flag-on build
+emits NO audit lines at runtime — treat "audit log empty during canary" as a
+stop condition, not a pass.
+
+### Flag-removal follow-up
+Card noted (post-cut-over), unchanged: remove the `cutover` feature gate and
+the `LSHELL_CUTOVER` env check once the CEO decides `cutover switch`. Until
+then the kill switch is "keep the flag off" / swap the two-slot entry back to
+`lshell.orig`.
+
+### Release-stage gate verification (this phase)
+- **Q25 deploy-release-decoupling — pass.** Feature + env gate exists and is
+  OFF by default; live runs prove all four states (default±env, cutover±env);
+  default build contains no session code; kill switch and removal card
+  documented. Evidence: `demo/phase4-release-evidence.txt`.
+- **Q26 progressive-delivery — pass.** Two-slot swap runbook above; rollback =
+  single rename; no real login shell switches before CEO cut-over.
+- **Q27 observability — FAIL (gap).** The running flag-on app emits no audit
+  lines: `audit::log_security_event` has no call sites outside `src/audit.rs`
+  — the session loop never wires emission — while the pinned original with
+  `security_audit_json=1` emits ECS JSON lines live (captured side-by-side,
+  evidence file). Emission semantics also diverge (port treats `logpath` as
+  the file; upstream uses directory + `logfilename` + `loglevel>0` gating).
+  Formatter byte-parity holds (phases 2–3), but the release artifact does not
+  produce structured logs at runtime. Remediation: wire audit emission into
+  the loop with the phase-5 operational-tracing card (D10), extend the corpus
+  with an audit-enabled case, re-verify.
+- **Q15 infra-runtime-defenses — N/A per matrix.** No infrastructure/service/
+  deployment config for this CLI binary; least-privilege in the artifact
+  re-verified: mode 0775, no setuid/setgid bits, runs as the invoking user,
+  no privilege machinery in `src/`.
+
+### Must-fix before cut-over (release-readiness findings, not gate ids)
+1. **Flaky test suite**: `cargo test` is non-deterministic — builtins tests
+   mutate the process-wide cwd while config::resolve tests derive temp dirs
+   from `current_dir()` (intermittent failures in both feature configs); and
+   `parse("#")` returns Ok with a zero-token segment, violating the
+   parse-is-total property (runtime unaffected; loop ignores `#` lines
+   pre-parse). Fix: serialise/decouple cwd-touching tests; align the parser
+   or the property with the verified upstream contract. Details and repro in
+   `demo/phase4-release-evidence.txt`.
+2. **Audit-emission wiring (Q27)** as above — blocks the canary, not the tag.
