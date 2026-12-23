@@ -184,7 +184,7 @@ fn run_case(case: &Case, root: &std::path::Path) -> Value {
             let before = env_snapshot();
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
-            let mut retcode: i32;
+            let retcode: i32;
             let mut delegates: Vec<String> = Vec::new();
             let mut exited = false;
             match case.kind.as_str() {
