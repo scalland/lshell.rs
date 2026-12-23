@@ -538,6 +538,103 @@ fn local_date_parts() -> (i64, i64, i64) {
     }
 }
 
+/// D10: operational structured-logging stack.
+///
+/// Installs a `tracing` + `tracing-subscriber` JSON subscriber for
+/// OPERATIONAL logs only — diagnostics about the program's own operation
+/// (startup, config resolution steps, builtin dispatch traces). This is
+/// deliberately separate from the byte-exact upstream audit event formats
+/// above: audit events are produced by the hand-rolled formatter and never
+/// route through `tracing`, so P4's parity tests are unaffected.
+///
+/// Operational lines go to **stderr** so stdout stays byte-exact for the
+/// banner and the parity corpus harness. No secrets or personal data are
+/// logged: callers must pass only operational fields (no user content,
+/// no tokens, no paths beyond what the operation itself names).
+///
+/// Idempotent: a second call is a no-op (`try_init`), so the parity
+/// harness and unit tests can call `run()` repeatedly without panicking.
+pub fn init_operational_tracing() {
+    use tracing_subscriber::fmt;
+    let _ = fmt()
+        .json()
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
+/// A `Write` sink that accumulates into a shared buffer — the test seam
+/// for [`init_operational_tracing`]'s emission format (the real init
+/// writes to stderr; the test builds the same subscriber over this).
+/// (Lives inside the test module so it never ships in a build.)
+#[cfg(test)]
+mod oplog_tests {
+    use super::init_operational_tracing;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// D10 acceptance: operational logs emit as structured JSON via
+    /// tracing-subscriber. Build the same subscriber the init installs
+    /// (json, no target) over a buffer sink, emit one operational event,
+    /// and assert the line is parseable JSON carrying the event fields —
+    /// and nothing resembling a secret.
+    #[test]
+    fn operational_logs_emit_structured_json() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf_for_writer = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_target(false)
+            .with_writer(move || SharedBuf(Arc::clone(&buf_for_writer)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(command = "ls", "operational event");
+        });
+        let bytes = buf.lock().unwrap().clone();
+        let text = String::from_utf8(bytes).expect("valid utf-8");
+        let line = text.lines().next().expect("one JSON line emitted");
+        let value: serde_json::Value =
+            serde_json::from_str(line).expect("emits parseable JSON");
+        // tracing-subscriber's JSON format nests event fields under
+        // "fields"; level/message live there, timestamp at the top.
+        assert_eq!(value["fields"]["message"], "operational event");
+        assert_eq!(value["fields"]["command"], "ls");
+        assert_eq!(value["level"], "INFO");
+        assert!(value["timestamp"].is_string());
+        // No secrets or personal data: the line carries only the fields we
+        // put there; no token/user/path keys.
+        for forbidden in ["token", "password", "secret", "LSHELL_SESSION_ID"] {
+            assert!(
+                !line.to_lowercase().contains(forbidden),
+                "operational log line must not carry {forbidden:?}"
+            );
+        }
+    }
+
+    /// The init is idempotent (try_init): calling it twice must not panic,
+    /// so repeated run() calls in tests/harness are safe.
+    #[test]
+    fn init_is_idempotent() {
+        init_operational_tracing();
+        init_operational_tracing();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
