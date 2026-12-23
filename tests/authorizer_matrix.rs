@@ -5,9 +5,9 @@
 //! effective `Policy`, then the shipped authorizer (P6 core: allow/deny
 //! lists, forbidden scan, sudo/privilege-escalation limit; P9: path/
 //! home_path ACL, the grep implicit-pattern "regex rule") renders the
-//! verdict. Each cell asserts the verdict AND the warning reason (message
-//! + `Reason` + `Warning`); any mismatch against the recorded original is
-//! a release blocker.
+//! verdict. Each cell asserts the verdict AND the warning reason (the
+//! message, the `Reason` and the `Warning`); any mismatch against the
+//! recorded original is a release blocker.
 //!
 //! Seeded from the pinned upstream 0.11.1 (tag `eb1b1362`) test suite
 //! (526 tests): `test/test_unit.py` TestFunctions U03/U04/U05
