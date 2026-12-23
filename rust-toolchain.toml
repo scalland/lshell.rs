@@ -1,0 +1,4 @@
+[toolchain]
+# Pinned stable toolchain for reproducible gates (Q1/Q2).
+channel = "1.97.0"
+components = ["cargo", "rustfmt", "clippy"]
