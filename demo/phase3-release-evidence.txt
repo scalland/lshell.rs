@@ -1,0 +1,62 @@
+# Phase 3 release-readiness evidence — VP Engineering (2026-12-23)
+
+Branch: tech-team/20261223-141009-port-https-github-com-ghantoos, HEAD 44e63e1.
+
+## Build hand-off
+- Recorded integration build was at aeff193 (17:44); HEAD (44e63e1) adds D13 lint
+  cleanup in src/builtins.rs. Rebuilt once per the build hand-off rules:
+  `cargo build --release` -> Finished, artifact target/release/lshell.rs 457816 B,
+  sha256 0a2140d7ac67ced34670c968a5a48552fbb36c137b8b2ea4fe0a2734043dd4bb —
+  byte-identical to the previously built artifact (lint-only change), so the
+  artifact is current at HEAD.
+
+## Q25 deploy-release-decoupling
+- `cutover` feature declared in Cargo.toml, OFF by default (D-T6).
+- Two-half gate in src/flag.rs: compile-time feature AND env LSHELL_CUTOVER
+  (present-and-non-empty); default builds can never be enabled (test
+  flag::tests::enabled_requires_feature_and_env).
+- Both build configurations compile: `cargo build --locked` and
+  `cargo build --locked --features cutover` — Finished, zero errors.
+- Default artifact runs: prints only `lshell.rs 0.11.1`, exit 0 — flag-off
+  behaviour (interactive loop lands in phase 4; nothing user-visible changes
+  pre-cut-over).
+- Audit emission compiled out of default builds: test
+  audit::tests::emit_respects_disabled_flag passes (no log file created even
+  with an enabled conf; /tmp probe file absent after run).
+- Kill switch = keep the flag; flag-removal card noted post-cut-over in
+  demo/release-plan.md.
+
+## Q27 observability — byte-parity evidence (live, this phase)
+- Live diff: pinned original Python formatter (orig/lshell/lshell/audit.py,
+  EcsJsonFormatter, timestamp pinned to 2024-03-15T06:20:31.456Z, run via
+  .venv-upstream python 3.12) vs the port's recorded fixture line extracted
+  from src/audit.rs (FIXTURE_ALLOWED_INFO): IDENTICAL. Full canonical
+  command-authorization line reproduced below.
+- Test suites: default build `cargo test --locked --lib` 167 passed / 0 failed
+  (2 ignored); `--features cutover` audit suite 15 passed / 0 failed incl.
+  live-emission byte test (emitted bytes == captured upstream line + newline).
+- No metrics/tracing endpoints: CLI binary, no service surface (decisions.md);
+  operational tracing JSON stack is follow-on card D10 (phase 5 goal);
+  upstream audit format stays byte-for-byte per parity-beats-prettiness.
+
+## Canonical sample audit line (original == port, byte-for-byte)
+ORIGINAL (python, pinned 0.11.1) :
+{"@timestamp": "2024-03-15T06:20:31.456Z", "ecs.version": "8.11.0", "event.action": "command_authorization", "event.category": ["authentication", "process"], "event.kind": "event", "event.outcome": "success", "event.reason": "rule ls allowed", "event.type": ["access"], "log.level": "info", "lshell.security.allowed": true, "message": "lshell command authorization decision", "process.command_line": "ls -la", "session.id": "s-42", "source.ip": "127.0.0.1", "user.name": "ceo"}
+
+PORT (rust fixture, src/audit.rs) :
+{"@timestamp": "2024-03-15T06:20:31.456Z", "ecs.version": "8.11.0", "event.action": "command_authorization", "event.category": ["authentication", "process"], "event.kind": "event", "event.outcome": "success", "event.reason": "rule ls allowed", "event.type": ["access"], "log.level": "info", "lshell.security.allowed": true, "message": "lshell command authorization decision", "process.command_line": "ls -la", "session.id": "s-42", "source.ip": "127.0.0.1", "user.name": "ceo"}
+
+DIFF: IDENTICAL
+
+## Q26 progressive-delivery
+- Two-slot entry-point swap runbook in demo/release-plan.md (phase sections
+  1-3); rollback = single rename back to lshell.orig; no real login shell
+  switches before CEO cut-over.
+
+## Q15 infra-runtime-defenses — N/A per matrix (verified anyway)
+- No infrastructure, service, network or deployment config for this CLI
+  binary (matrix Q15 applies=false).
+- Least privilege in the delivery artifact: target/release/lshell.rs mode
+  0775, NO setuid/setgid bits, runs as the invoking user; no setuid/capability
+  /root machinery in src/ (authorizer only *filters* sudo as a command — no
+  privilege elevation implemented); executor uses plain fork/exec/setsid.
