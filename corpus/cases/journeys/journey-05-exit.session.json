@@ -1,0 +1,26 @@
+{
+  "id": "journey-05-exit",
+  "description": "Exit: 'exit' ends the restricted shell session cleanly; the child reaches EOF with exit code 0.",
+  "config": "lshell-journeys.conf",
+  "cli_args": [],
+  "steps": [
+    {
+      "send": "exit",
+      "expect": "eof"
+    }
+  ],
+  "spawn": {
+    "argv": [
+      "<python 3.12.3>",
+      "orig/lshell/bin/lshell",
+      "--config",
+      "<corpus/cases/journeys/lshell-journeys.conf>"
+    ],
+    "cwd": "<fresh temp dir; also exported as HOME>",
+    "env_notes": "SSH_*/SSH_ORIGINAL_COMMAND/LSHELL_ARGS/LSHELL_SESSION_ID/LPS1 removed"
+  },
+  "timeout": 10,
+  "expect_after_spawn": "<user>:~\\$  (prompt; regex, not literal)",
+  "transcript": "journey-05-exit.out",
+  "exit_status": "journey-05-exit.exit"
+}
