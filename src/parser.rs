@@ -1,48 +1,63 @@
 //! Command-line tokenization/parsing with upstream 0.11.x parser semantics.
 //!
-//! Port source: lshell 0.11.x `lshell/parser.py` (`LshellParser`, the
-//! pyparsing-based parser) plus `lshell/utils.py::split_command_sequence`
-//! (upstream's own top-level scanner, used for quote/substitution
-//! recognition). Tokenization of each command segment uses the `shlex` crate
-//! for Python-shlex quoting semantics, per card P3.
+//! Port source: lshell 0.11.1 `lshell/parser.py` (`LshellParser`, the
+//! pyparsing-based grammar at tag 0.11.1, commit eb1b136). Parity is
+//! proven by replaying `corpus/parser_parity.jsonl` — recorded from the
+//! pinned Python original on this host — through `tests/parser_parity.rs`.
 //!
-//! Behaviour (cross-checked against the Python original on this host):
+//! Observable parity key: **parse acceptance** (`Ok` vs `Err`, mirroring
+//! upstream's `ParseResults` vs `None`). Token *text* is deliberately not
+//! the parity key: per card P3 the port tokenizes words with the `shlex`
+//! crate (Python-shlex quoting semantics), which strips quotes and
+//! resolves backslash escapes, while the upstream grammar's `Word`
+//! tokens keep the raw characters. `validate_command` is likewise kept
+//! with the upstream *unit test* semantics (flat token count, 255-char
+//! cap) and is not compared across representations. Both deviations are
+//! noted in the card's parity coverage record.
+//!
+//! Grammar semantics pinned by the recorded corpus:
 //!
 //! * Control characters (ord < 32, except `\n`, `\r`, `\t`) are stripped
 //!   before parsing (`_clean_input`).
-//! * The line is split at top-level operators `&&`, `||`, `|`, `;` and a
-//!   trailing background `&`, while single quotes, double quotes,
-//!   backtick command substitution, `$(...)` (nestable) and `${...}`
-//!   (nestable) protect their contents. Backslash escapes apply outside
-//!   single quotes.
-//! * Parse errors (upstream returned `None`): empty/whitespace-only line;
-//!   unterminated quote/substitution; a line starting with an operator;
-//!   adjacent operators (e.g. `echo &&&& ls`, `echo;;ls`, `echo ; ; ls`);
-//!   a line ending in `&&`, `||` or `|`; a bare `&` followed by a command
-//!   (upstream grammar allows `&` only as a background suffix); a redirect
-//!   operator with no target word.
-//! * Each command segment is tokenized with Python-shlex semantics; a
-//!   segment may carry redirects using upstream's operator forms
-//!   (`>`, `>>`, `<`, `2>`, `2>>`, `>&`). Upstream's grammar admits at most
-//!   one redirect per command and no words after its target; this port is
-//!   deliberately lenient there (multiple redirects) and keeps forms the
-//!   pyparsing grammar rejects but upstream's scanner keeps, e.g.
-//!   `echo hi >/tmp/out 2>&1`. Deviations are listed in the card's parity
-//!   coverage notes.
+//! * After cleaning, any character outside ASCII printable (0x20..=0x7e)
+//!   plus `\t\n\r` fails the whole line (the grammar's `printables` is
+//!   ASCII-only): `echo naïve` and `echo \x7f` are errors upstream.
+//! * Top-level splitting happens at `&&`, `||`, `|` and `;`. A region is
+//!   protected from splitting only when *terminated*: `'...'`, `"..."`
+//!   (backslash escapes the next character inside both), `` `...` ``,
+//!   `$(...)` (up to the first `)`), and `${word}` where `word` is
+//!   `[A-Za-z0-9_]+`. Unterminated constructs are plain words, so
+//!   operators inside them DO split (`echo "a && b` is two segments).
+//! * Backslash is NOT an escape for the grammar: `echo \; ls` splits at
+//!   `;` and `echo \&\& ls` fails.
+//! * `&` is a background suffix inside a segment, never a separator:
+//!   it may follow at least one word, occur at most once, and may be
+//!   followed only by a single `redirect + target` (or nothing).
+//!   `ls & echo`, `echo & & ls`, `a & b` fail; `echo &; ls`, `a &;`,
+//!   `ls &> x` parse.
+//! * Redirect operators inside a segment: `>`, `>>`, `<`, `>&` (a `>`
+//!   glued to `&`). At most one redirect per segment, exactly one target
+//!   word, and nothing after the target: `cmd > a b`, `a > b > c`,
+//!   `ls >`, `echo hi >/tmp/out 2>&1` fail. Digits are word characters,
+//!   so `ls 2> f` is word `2` + redirect `>` (upstream's flat form).
+//! * Sequence rules: a line may not start with an operator, may not have
+//!   adjacent operators, and may not end in `&&`, `||` or `|`. A single
+//!   trailing `;` is a trailing semicolon (`ls;`, `echo; echo;`), not an
+//!   operator without a command.
 //!
 //! This module is not wired into any runtime path yet; the shell only
 //! switches to the ported pipeline behind the `cutover` feature flag
 //! (D-T6), so merging this unit changes nothing at runtime.
 
-/// Parse error, mirroring upstream's `None`/`ParseException` outcome.
+/// Parse error, mirroring upstream's `None` outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     /// The (cleaned) line is empty or whitespace-only; the upstream
     /// grammar requires at least one command.
     Empty,
-    /// Malformed syntax: unbalanced quotes/substitutions, leading or
-    /// adjacent operators, dangling `&&`/`||`/`|`, `&` before a command,
-    /// or a redirect without a target. Upstream message: "unknown syntax".
+    /// Malformed syntax: non-ASCII content, leading or adjacent
+    /// operators, dangling `&&`/`||`/`|`, bad background placement, or
+    /// malformed redirects. Upstream message: "unknown syntax".
     UnknownSyntax,
 }
 
@@ -82,25 +97,27 @@ impl Operator {
     }
 }
 
-/// A redirection attached to a command, using upstream's operator forms
-/// (`>`, `>>`, `<`, `2>`, `2>>`, `>&`).
+/// A redirection attached to a command. Upstream's `redirection_ops`
+/// list also spells `2>`/`2>>`, but digits are word characters in the
+/// grammar, so those always lex as word + `>`/`>>` (e.g. `ls 2> f` is
+/// word `2`, redirect `>`, word `f`); only these forms occur here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Redirect {
-    /// The redirection operator as written (e.g. `">>"`, `"2>"`).
-    pub op: String,
-    /// The redirection target word (may be empty when the operator was
-    /// written glued to its target, e.g. `>out`).
+    /// The redirection operator as written (`">"`, `">>"`, `"<"`, `">&"`).
+    pub op: &'static str,
+    /// The redirection target word (quotes resolved per shlex).
     pub target: String,
 }
 
-/// One command segment: tokenized words, redirects and a background flag.
+/// One command segment: tokenized words, an optional redirect and a
+/// background flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     /// Tokenized words (quotes removed per Python-shlex semantics).
     pub tokens: Vec<String>,
-    /// Redirections found in this segment.
-    pub redirects: Vec<Redirect>,
-    /// True when the segment was backgrounded with a trailing `&`.
+    /// The single redirection found in this segment, if any.
+    pub redirect: Option<Redirect>,
+    /// True when the segment was backgrounded with `&`.
     pub background: bool,
 }
 
@@ -120,7 +137,7 @@ impl Command {
 }
 
 /// A command segment plus the operator that separates it from the next
-/// segment (None for the last segment).
+/// segment (`None` for the last segment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
     /// The command itself.
@@ -134,11 +151,15 @@ pub struct Segment {
 pub struct CommandAst {
     /// The segments, in order.
     pub segments: Vec<Segment>,
+    /// True when the line ended with a single trailing `;` (upstream's
+    /// `trailing_semicolon`), which is not a command separator.
+    pub trailing_semicolon: bool,
 }
 
 impl CommandAst {
     /// Upstream `validate_command`: reject more than 20 flattened tokens
-    /// or any token longer than 255 characters.
+    /// or any token longer than 255 characters (upstream unit-test
+    /// semantics: flat token list, not nested groups).
     pub fn validate(&self) -> bool {
         const MAX_TOKENS: usize = 20;
         const MAX_TOKEN_LENGTH: usize = 255;
@@ -151,13 +172,9 @@ impl CommandAst {
                     return false;
                 }
             }
-            for redirect in &segment.command.redirects {
+            if let Some(redir) = &segment.command.redirect {
                 count += 1;
-                if redirect.op.len() > MAX_TOKEN_LENGTH {
-                    return false;
-                }
-                count += 1;
-                if redirect.target.len() > MAX_TOKEN_LENGTH {
+                if redir.target.len() > MAX_TOKEN_LENGTH {
                     return false;
                 }
             }
@@ -167,6 +184,9 @@ impl CommandAst {
             if segment.operator.is_some() {
                 count += 1;
             }
+        }
+        if self.trailing_semicolon {
+            count += 1;
         }
         count <= MAX_TOKENS
     }
@@ -180,290 +200,202 @@ pub fn clean_input(line: &str) -> String {
         .collect()
 }
 
-/// A raw token from the top-level scan: either a command segment (kept
-/// verbatim, quotes and all) or a control operator.
+/// Upstream grammar accepts only `printables` (ASCII) plus the
+/// whitespace `_clean_input` keeps. Anything else (non-ASCII, DEL)
+/// fails the parse.
+fn is_grammar_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (' ' <= c && c <= '\u{7e}')
+}
+
+/// A raw token from the top-level scan: a command segment (a raw char
+/// range of `cleaned`, quotes and all) or a control operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScanToken {
-    Segment(String),
+    Segment(usize, usize),
     Op(&'static str),
 }
 
-/// Port of upstream `utils.split_command_sequence`'s scanner: split at
-/// top-level operators while single quotes, double quotes, backticks,
-/// `$(...)` and `${...}` protect their contents. Returns None when a
-/// quote or substitution is left unterminated.
-fn scan_top_level(line: &str) -> Option<Vec<ScanToken>> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut tokens: Vec<ScanToken> = Vec::new();
-    let mut current: Vec<char> = Vec::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
-    let mut escaped = false;
-    let mut cmd_subst_depth = 0usize;
-    let mut var_brace_depth = 0usize;
-    let mut i = 0usize;
-
-    // Upstream flush_current(): trim and keep non-empty runs only.
-    macro_rules! flush {
-        () => {
-            let command: String = current.iter().collect();
-            let trimmed = command.trim();
-            if !trimmed.is_empty() {
-                tokens.push(ScanToken::Segment(trimmed.to_string()));
-            }
-            current.clear();
-        };
+/// Push `chars[start..end]` as a segment token, trimmed of surrounding
+/// whitespace (only the run between operators matters).
+fn push_trimmed_segment(chars: &[char], start: usize, end: usize, tokens: &mut Vec<ScanToken>) {
+    let mut s = start;
+    let mut e = end;
+    while s < e && chars[s].is_whitespace() {
+        s += 1;
     }
+    while e > s && chars[e - 1].is_whitespace() {
+        e -= 1;
+    }
+    if s < e {
+        tokens.push(ScanToken::Segment(s, e));
+    }
+}
 
+/// Mark every character index inside a *terminated* protected region:
+/// `'...'`, `"..."` (backslash escapes inside), `` `...` ``, `$(...)`
+/// (up to the first `)`), `${word}` (`word` = `[A-Za-z0-9_]+`).
+/// Unterminated openers protect nothing: the grammar's `Word` tokens
+/// then swallow the characters literally.
+fn protected_mask(chars: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; chars.len()];
+    let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        let next = chars.get(i + 1).copied();
-
-        if escaped {
-            current.push(c);
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if c == '\\' && !in_single {
-            current.push(c);
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if !in_double && !in_backtick && c == '\'' {
-            in_single = !in_single;
-            current.push(c);
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_backtick && c == '"' {
-            in_double = !in_double;
-            current.push(c);
-            i += 1;
-            continue;
-        }
-        if !in_single && c == '`' {
-            in_backtick = !in_backtick;
-            current.push(c);
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_backtick && c == '$' && next == Some('(') {
-            cmd_subst_depth += 1;
-            current.push(c);
-            current.push('(');
-            i += 2;
-            continue;
-        }
-        if !in_single && !in_backtick && c == '$' && next == Some('{') {
-            var_brace_depth += 1;
-            current.push(c);
-            current.push('{');
-            i += 2;
-            continue;
-        }
-        if cmd_subst_depth > 0 && !in_single && !in_backtick && c == ')' {
-            cmd_subst_depth -= 1;
-            current.push(c);
-            i += 1;
-            continue;
-        }
-        if var_brace_depth > 0 && !in_single && !in_backtick && c == '}' {
-            var_brace_depth -= 1;
-            current.push(c);
-            i += 1;
-            continue;
-        }
-
-        let is_top_level = !in_single
-            && !in_double
-            && !in_backtick
-            && cmd_subst_depth == 0
-            && var_brace_depth == 0;
-
-        if is_top_level {
-            let op: Option<&'static str> = if c == '&' && next == Some('&') {
-                Some("&&")
-            } else if c == '|' && next == Some('|') {
-                Some("||")
-            } else if c == ';' {
-                Some(";")
-            } else if c == '|' {
-                Some("|")
-            } else if c == '&' {
-                // Upstream keeps `2>&1`-style redirections unsplit: a bare
-                // `&` directly after `>` or `<` is not a background op.
-                let prev = current
-                    .iter()
-                    .rev()
-                    .find(|ch| !ch.is_whitespace())
-                    .copied()
-                    .unwrap_or('\0');
-                if prev != '>' && prev != '<' {
-                    Some("&")
-                } else {
-                    None
+        let mut end: Option<usize> = None;
+        match c {
+            '\'' | '"' => {
+                // Backslash escapes the next character inside both quote
+                // kinds (pyparsing quoted_string escChar); the escape and
+                // the escaped char stay inside the region.
+                let mut j = i + 1;
+                while j < chars.len() {
+                    if chars[j] == '\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == c {
+                        end = Some(j + 1);
+                        break;
+                    }
+                    j += 1;
                 }
+            }
+            '`' => {
+                // SkipTo("`"): plain next backtick, no escapes.
+                if let Some(j) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
+                    end = Some(j + 1);
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                // SkipTo(")"): up to the first ')', no nesting.
+                if let Some(j) = (i + 2..chars.len()).find(|&j| chars[j] == ')') {
+                    end = Some(j + 1);
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                // var_expansion: ${ alnum/underscore word }
+                let mut j = i + 2;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                if j > i + 2 && chars.get(j) == Some(&'}') {
+                    end = Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        if let Some(end) = end {
+            for slot in mask.iter_mut().take(end).skip(i) {
+                *slot = true;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    mask
+}
+
+/// Port of the upstream grammar's top-level split: `&&`, `||`, `|`, `;`
+/// outside protected regions. Backslash is not an escape; `&` is not a
+/// separator (it is a background suffix handled inside a segment).
+fn scan_top_level(chars: &[char], mask: &[bool]) -> Vec<ScanToken> {
+    let mut tokens: Vec<ScanToken> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !mask[i] {
+            let op: Option<&'static str> = if chars[i] == '&' && chars.get(i + 1) == Some(&'&') {
+                Some("&&")
+            } else if chars[i] == '|' && chars.get(i + 1) == Some(&'|') {
+                Some("||")
+            } else if chars[i] == '|' {
+                Some("|")
+            } else if chars[i] == ';' {
+                Some(";")
             } else {
                 None
             };
-
             if let Some(op) = op {
-                flush!();
+                push_trimmed_segment(chars, start, i, &mut tokens);
                 tokens.push(ScanToken::Op(op));
-                i += op.chars().count();
-                continue;
-            }
-        }
-
-        current.push(c);
-        i += 1;
-    }
-
-    if in_single || in_double || in_backtick || cmd_subst_depth > 0 || var_brace_depth > 0 {
-        return None;
-    }
-
-    flush!();
-    Some(tokens)
-}
-
-/// Upstream's redirection operator forms (`redirection_ops` in the 0.11.x
-/// grammar). Longest-first so `>>`/`2>>`/`2>` win over `>`.
-const REDIRECT_OPS: [&str; 6] = ["2>>", ">>", "2>", ">&", ">", "<"];
-
-/// A piece of a command segment: either a run of words or a redirection
-/// operator found at top level (outside quotes).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Piece {
-    Words(String),
-    Redir(&'static str),
-}
-
-/// Split a raw segment at top-level redirection operators, honouring
-/// quotes and backslash escapes so quoted `>` never counts.
-fn split_redirects(raw: &str) -> Vec<Piece> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    macro_rules! emit_words {
-        ($end:expr) => {
-            let text: String = chars[start..$end].iter().collect();
-            if !text.trim().is_empty() {
-                pieces.push(Piece::Words(text));
-            }
-        };
-    }
-
-    while i < chars.len() {
-        let c = chars[i];
-
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if c == '\\' && !in_single {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if !in_double && c == '\'' {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if !in_single && c == '"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-
-        if !in_single && !in_double {
-            let matched = REDIRECT_OPS
-                .iter()
-                .copied()
-                .find(|op| {
-                    op.chars()
-                        .enumerate()
-                        .all(|(k, oc)| chars.get(i + k) == Some(&oc))
-                });
-            if let Some(op) = matched {
-                emit_words!(i);
-                pieces.push(Piece::Redir(op));
-                i += op.chars().count();
+                i += if matches!(op, "&&" | "||") { 2 } else { 1 };
                 start = i;
                 continue;
             }
         }
-
         i += 1;
     }
+    push_trimmed_segment(chars, start, chars.len(), &mut tokens);
+    tokens
+}
 
-    emit_words!(chars.len());
+/// A piece of a command segment: a run of words, a redirection operator
+/// or a background `&`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Words(String),
+    Redir(&'static str),
+    Amp,
+}
+
+/// Split one raw segment into word runs, redirection operators and `&`
+/// markers, honouring protected regions. Digits are word characters, so
+/// `2>` lexes as word `2` + `>` (upstream's flat token form).
+fn split_segment(chars: &[char], mask: &[bool]) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    let mut i = 0usize;
+
+    macro_rules! flush {
+        () => {
+            if !current.is_empty() {
+                let text: String = current.drain(..).collect();
+                if !text.trim().is_empty() {
+                    pieces.push(Piece::Words(text));
+                }
+            }
+        };
+    }
+
+    while i < chars.len() {
+        if !mask[i] {
+            let c = chars[i];
+            let (piece, width) = if c == '&' {
+                flush!();
+                (Some(Piece::Amp), 1)
+            } else if c == '>' {
+                flush!();
+                if chars.get(i + 1) == Some(&'>') {
+                    (Some(Piece::Redir(">>")), 2)
+                } else if chars.get(i + 1) == Some(&'&') {
+                    (Some(Piece::Redir(">&")), 2)
+                } else {
+                    (Some(Piece::Redir(">")), 1)
+                }
+            } else if c == '<' {
+                flush!();
+                (Some(Piece::Redir("<")), 1)
+            } else {
+                (None, 1)
+            };
+            if let Some(piece) = piece {
+                pieces.push(piece);
+                i += width;
+                continue;
+            }
+        }
+        current.push(chars[i]);
+        i += 1;
+    }
+    flush!();
     pieces
 }
 
-/// Tokenize one raw segment: Python-shlex words plus redirects. Falls back
-/// to whitespace splitting when the segment cannot be shlex-parsed (a
-/// trailing lone backslash, say), so parsing never panics or fails hard
-/// where upstream's scanner kept the text.
-fn build_command(raw: &str) -> Result<Command, ParseError> {
-    let mut tokens: Vec<String> = Vec::new();
-    let mut redirects: Vec<Redirect> = Vec::new();
-
-    let pieces = split_redirects(raw);
-    let mut iter = pieces.into_iter().peekable();
-    while let Some(piece) = iter.next() {
-        match piece {
-            Piece::Words(text) => {
-                let words = tokenize_words(&text);
-                tokens.extend(words);
-            }
-            Piece::Redir(op) => {
-                // Upstream's grammar requires a word after a redirection
-                // operator; peek without holding the borrow across next().
-                let target_text = match iter.peek() {
-                    Some(Piece::Words(text)) => Some(text.clone()),
-                    _ => None,
-                };
-                let target_text = match target_text {
-                    Some(text) => {
-                        let _ = iter.next();
-                        text
-                    }
-                    None => return Err(ParseError::UnknownSyntax),
-                };
-                let mut target_words = tokenize_words(&target_text).into_iter();
-                let target = target_words.next().unwrap_or_default();
-                redirects.push(Redirect {
-                    op: (*op).to_string(),
-                    target,
-                });
-                // Lenient beyond the upstream grammar: keep any words that
-                // followed the target as plain tokens instead of failing.
-                tokens.extend(target_words);
-            }
-        }
-    }
-
-    Ok(Command {
-        tokens,
-        redirects,
-        background: false,
-    })
-}
-
 /// Python-shlex tokenization via the `shlex` crate, with a lenient
-/// whitespace fallback for inputs `shlex` rejects (where Python would
-/// raise ValueError).
+/// whitespace fallback for inputs `shlex` rejects (a trailing lone
+/// backslash, an unterminated quote), so parsing never fails hard where
+/// the upstream grammar kept the text as a plain word.
 fn tokenize_words(text: &str) -> Vec<String> {
     match shlex::split(text) {
         Some(words) => words,
@@ -471,24 +403,101 @@ fn tokenize_words(text: &str) -> Vec<String> {
     }
 }
 
+/// Build one command segment. Upstream grammar per segment:
+/// `words* ('&')? (redirect word)?` — at most one background marker
+/// (after at least one word), at most one redirect, exactly one target
+/// word, and nothing after the target.
+fn build_command(chars: &[char], mask: &[bool]) -> Result<Command, ParseError> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut background = false;
+    let mut redirect: Option<Redirect> = None;
+
+    /// What may legally follow the pieces seen so far.
+    #[derive(PartialEq)]
+    enum State {
+        Start,      // words may follow
+        AfterAmp,   // only a redirect may follow
+        AfterRedir, // only the target word may follow
+        AfterWord,  // nothing may follow
+    }
+    let mut state = State::Start;
+    let mut pending_op: Option<&'static str> = None;
+
+    for piece in split_segment(chars, mask) {
+        match piece {
+            Piece::Words(text) => {
+                let words = tokenize_words(&text);
+                match state {
+                    State::Start => tokens.extend(words),
+                    State::AfterRedir => {
+                        if words.len() != 1 {
+                            return Err(ParseError::UnknownSyntax);
+                        }
+                        let op = pending_op.expect("redirect op set with AfterRedir");
+                        let target = words.into_iter().next().unwrap_or_default();
+                        redirect = Some(Redirect { op, target });
+                        state = State::AfterWord;
+                    }
+                    // Words after a background marker or after the target
+                    // are not part of the upstream grammar.
+                    State::AfterAmp | State::AfterWord => return Err(ParseError::UnknownSyntax),
+                }
+            }
+            Piece::Amp => {
+                // Background only directly after words; at most once.
+                if background || state != State::Start || tokens.is_empty() {
+                    return Err(ParseError::UnknownSyntax);
+                }
+                background = true;
+                state = State::AfterAmp;
+            }
+            Piece::Redir(op) => {
+                // One redirect, and only once a command word exists.
+                if redirect.is_some() || tokens.is_empty() {
+                    return Err(ParseError::UnknownSyntax);
+                }
+                pending_op = Some(op);
+                state = State::AfterRedir;
+            }
+        }
+    }
+
+    if state == State::AfterRedir {
+        // Redirect operator with no target word.
+        return Err(ParseError::UnknownSyntax);
+    }
+
+    Ok(Command {
+        tokens,
+        redirect,
+        background,
+    })
+}
+
 /// Parse a command line into the top-level command/operator sequence.
 ///
-/// Mirrors the 0.11.x parser: control characters are cleaned first, the
-/// line is scanned at top level (quotes, backticks, `$(...)`, `${...}`
-/// protect their contents), then each command segment is tokenized with
-/// Python-shlex semantics and its redirects extracted.
+/// Mirrors the 0.11.x grammar: control characters are cleaned first,
+/// non-ASCII content is rejected, the line is split at top-level `&&`,
+/// `||`, `|`, `;` (terminated quotes/substitutions protect their
+/// contents), then each segment is checked against the command grammar
+/// and tokenized with Python-shlex semantics.
 pub fn parse(line: &str) -> Result<CommandAst, ParseError> {
     let cleaned = clean_input(line);
     if cleaned.trim().is_empty() {
         return Err(ParseError::Empty);
     }
+    if !cleaned.chars().all(is_grammar_char) {
+        return Err(ParseError::UnknownSyntax);
+    }
 
-    let scanned = scan_top_level(&cleaned).ok_or(ParseError::UnknownSyntax)?;
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mask = protected_mask(&chars);
+    let scanned = scan_top_level(&chars, &mask);
     if scanned.is_empty() {
         return Err(ParseError::Empty);
     }
 
-    // Grammar rules validated against the Python original:
+    // Sequence rules validated against the Python original:
     if matches!(scanned[0], ScanToken::Op(_)) {
         return Err(ParseError::UnknownSyntax);
     }
@@ -502,52 +511,47 @@ pub fn parse(line: &str) -> Result<CommandAst, ParseError> {
             return Err(ParseError::UnknownSyntax);
         }
     }
-    // A bare `&` is only a background suffix; it may not be followed by
-    // another token (upstream grammar: `ls & echo` fails to parse).
-    for (idx, tok) in scanned.iter().enumerate() {
-        if matches!(tok, ScanToken::Op("&")) && idx + 1 < scanned.len() {
-            return Err(ParseError::UnknownSyntax);
-        }
-    }
 
+    let n = scanned.len();
     let mut segments: Vec<Segment> = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
+    let mut current: Option<Command> = None;
+    let mut trailing_semicolon = false;
 
-    for tok in scanned {
+    for (idx, tok) in scanned.iter().enumerate() {
         match tok {
-            ScanToken::Segment(text) => pending.push(text),
+            ScanToken::Segment(s, e) => {
+                // Scanner output alternates segment/op, so `current` is
+                // always None here; keep the contract total anyway.
+                if current.is_some() {
+                    return Err(ParseError::UnknownSyntax);
+                }
+                current = Some(build_command(&chars[*s..*e], &mask[*s..*e])?);
+            }
             ScanToken::Op(op) => {
-                if op == "&" {
-                    // Enforced above: this is the last token.
-                    let mut command = build_command(&pending.join(" "))?;
-                    command.background = true;
-                    segments.push(Segment {
-                        command,
-                        operator: None,
-                    });
-                    pending.clear();
+                if *op == ";" && idx + 1 == n {
+                    // Single trailing ';': upstream trailing_semicolon.
+                    trailing_semicolon = true;
                 } else {
-                    let operator = match op {
+                    let operator = match *op {
                         "&&" => Operator::AndAnd,
                         "||" => Operator::OrOr,
                         "|" => Operator::Pipe,
                         ";" => Operator::Semicolon,
-                        _ => unreachable!("scanner emits &&, ||, |, ; or &"),
+                        _ => unreachable!("scanner emits &&, ||, | or ;"),
                     };
+                    let command = current.take().ok_or(ParseError::UnknownSyntax)?;
                     segments.push(Segment {
-                        command: build_command(&pending.join(" "))?,
+                        command,
                         operator: Some(operator),
                     });
-                    pending.clear();
                 }
             }
         }
     }
 
-    // A trailing `;` or `&` may leave nothing pending.
-    if !pending.is_empty() {
+    if let Some(command) = current {
         segments.push(Segment {
-            command: build_command(&pending.join(" "))?,
+            command,
             operator: None,
         });
     }
@@ -557,9 +561,11 @@ pub fn parse(line: &str) -> Result<CommandAst, ParseError> {
         return Err(ParseError::UnknownSyntax);
     }
 
-    Ok(CommandAst { segments })
+    Ok(CommandAst {
+        segments,
+        trailing_semicolon,
+    })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,17 +600,18 @@ mod tests {
 
     #[test]
     fn validate_command_rejects_excessive_token_count() {
-        // Upstream: 21 flattened tokens -> False, 20 -> True.
+        // Upstream unit test: 21 flat tokens -> False, 20 -> True.
         let words: Vec<String> = (0..21).map(|i| i.to_string()).collect();
         let ast = CommandAst {
             segments: vec![Segment {
                 command: Command {
                     tokens: words,
-                    redirects: vec![],
+                    redirect: None,
                     background: false,
                 },
                 operator: None,
             }],
+            trailing_semicolon: false,
         };
         assert!(!ast.validate());
 
@@ -613,27 +620,29 @@ mod tests {
             segments: vec![Segment {
                 command: Command {
                     tokens: words20,
-                    redirects: vec![],
+                    redirect: None,
                     background: false,
                 },
                 operator: None,
             }],
+            trailing_semicolon: false,
         };
         assert!(ast20.validate());
     }
 
     #[test]
     fn validate_command_rejects_overlong_token() {
-        // Upstream: a 256-char token -> False, 255 -> True.
+        // Upstream unit test: a 256-char token -> False, 255 -> True.
         let ast = CommandAst {
             segments: vec![Segment {
                 command: Command {
                     tokens: vec!["x".repeat(256)],
-                    redirects: vec![],
+                    redirect: None,
                     background: false,
                 },
                 operator: None,
             }],
+            trailing_semicolon: false,
         };
         assert!(!ast.validate());
 
@@ -641,153 +650,242 @@ mod tests {
             segments: vec![Segment {
                 command: Command {
                     tokens: vec!["x".repeat(255)],
-                    redirects: vec![],
+                    redirect: None,
                     background: false,
                 },
                 operator: None,
             }],
+            trailing_semicolon: false,
         };
         assert!(ast255.validate());
     }
 
-    // ---- Grammar/operator rules replayed against the Python original ----
+    // ---- Grammar rules pinned by the recorded corpus ----
 
     #[test]
     fn parse_rejects_empty_and_blank_lines() {
-        // Upstream grammar: '' and '   ' fail to parse (None).
         assert_eq!(parse(""), Err(ParseError::Empty));
         assert_eq!(parse("   "), Err(ParseError::Empty));
         assert_eq!(parse("\t\n"), Err(ParseError::Empty));
     }
 
     #[test]
+    fn parse_rejects_non_ascii_content() {
+        // Upstream grammar is ASCII-printables-only.
+        assert_eq!(parse("echo naïve"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("echo \x7fdel"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("é中😀 > 文件"), Err(ParseError::UnknownSyntax));
+    }
+
+    #[test]
     fn parse_allows_trailing_semicolon_and_background() {
-        // Upstream: 'ls;' and 'ls &' parse.
+        // Upstream: 'ls;' and 'ls &' parse; the trailing ';' is a
+        // trailing semicolon, not a separator.
         let parsed = parse("ls;").expect("trailing ; parses");
         assert_eq!(parsed.segments.len(), 1);
-        assert_eq!(parsed.segments[0].operator, Some(Operator::Semicolon));
+        assert_eq!(parsed.segments[0].operator, None);
+        assert!(parsed.trailing_semicolon);
 
         let parsed = parse("ls &").expect("trailing & parses");
         assert_eq!(parsed.segments.len(), 1);
         assert!(parsed.segments[0].command.background);
         assert_eq!(parsed.segments[0].operator, None);
+
+        let parsed = parse("echo; echo;").expect("two commands, trailing ;");
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].operator, Some(Operator::Semicolon));
+        assert!(parsed.trailing_semicolon);
     }
 
     #[test]
-    fn parse_rejects_ampersand_before_command() {
-        // Upstream grammar: 'ls & echo' and 'echo & echo' fail (None);
-        // bare & is only a background suffix.
+    fn parse_background_amp_is_a_suffix_not_a_separator() {
+        // Upstream: bare & is a background suffix; only operators (or
+        // nothing) may follow it.
         assert_eq!(parse("ls & echo"), Err(ParseError::UnknownSyntax));
         assert_eq!(parse("echo & echo"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("echo & & ls"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("a&b"), Err(ParseError::UnknownSyntax));
+
+        let parsed = parse("echo &; ls").expect("background then ; parses");
+        assert_eq!(parsed.segments.len(), 2);
+        assert!(parsed.segments[0].command.background);
+        assert_eq!(parsed.segments[0].operator, Some(Operator::Semicolon));
+
+        let parsed = parse("ls &> x").expect("background + redirect parses");
+        assert!(parsed.segments[0].command.background);
+        assert_eq!(
+            parsed.segments[0].command.redirect,
+            Some(Redirect {
+                op: ">",
+                target: "x".to_string()
+            })
+        );
     }
 
     #[test]
     fn parse_rejects_leading_and_adjacent_operators() {
-        // Upstream: '&& ls', 'echo;;ls', 'echo ; ; ls' fail (None).
+        // Upstream: '&& ls', 'echo;;ls', 'echo ; ; ls', '&', ';', '|'
+        // and '&&' alone all fail.
         assert_eq!(parse("&& ls"), Err(ParseError::UnknownSyntax));
         assert_eq!(parse("echo;;ls"), Err(ParseError::UnknownSyntax));
         assert_eq!(parse("echo ; ; ls"), Err(ParseError::UnknownSyntax));
-        // Trailing && / || / | fail.
         assert_eq!(parse("ls &&"), Err(ParseError::UnknownSyntax));
         assert_eq!(parse("ls ||"), Err(ParseError::UnknownSyntax));
         assert_eq!(parse("ls |"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("&"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse(";"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("|"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("&&"), Err(ParseError::UnknownSyntax));
     }
 
     #[test]
-    fn parse_keeps_quoted_operators_inside_segments() {
-        // Upstream scanner test: 'echo "a&&b||c" && echo done' keeps the
-        // quoted operators literal.
+    fn parse_protects_only_terminated_regions() {
+        // Terminated regions protect their contents ...
         let parsed = parse("echo \"a&&b||c\" && echo done").expect("parses");
         assert_eq!(parsed.segments.len(), 2);
         assert_eq!(parsed.segments[0].command.args(), ["a&&b||c".to_string()]);
         assert_eq!(parsed.segments[0].operator, Some(Operator::AndAnd));
-    }
 
-    #[test]
-    fn parse_keeps_substitutions_and_expansions_unsplit() {
-        // Upstream scanner tests: $(), nested $(), ${...:-a||b&&c} stay
-        // in one segment; within a segment the words follow Python-shlex
-        // tokenization (substitution text tokenizes like Python shlex).
-        let parsed = parse("echo $(printf '%s' 'a|b') | wc -c").expect("parses");
+        // ... unterminated constructs are plain words, so operators
+        // inside them DO split (upstream grammar semantics).
+        let parsed = parse("echo \"a && b").expect("unterminated dq splits");
         assert_eq!(parsed.segments.len(), 2);
-        assert_eq!(
-            parsed.segments[0].command.args(),
-            ["$(printf".to_string(), "%s".to_string(), "a|b)".to_string()]
-        );
+        assert_eq!(parsed.segments[0].command.args(), ["\"a".to_string()]);
+        assert_eq!(parsed.segments[0].operator, Some(Operator::AndAnd));
+
+        let parsed = parse("echo 'a | b").expect("unterminated sq splits");
+        assert_eq!(parsed.segments.len(), 2);
         assert_eq!(parsed.segments[0].operator, Some(Operator::Pipe));
-        assert_eq!(parsed.segments[1].command.name(), Some("wc"));
 
-        let parsed = parse("echo ${LSHELL_WORD:-a||b&&c} && echo done").expect("parses");
+        let parsed = parse("echo `a ; b").expect("unterminated backtick splits");
         assert_eq!(parsed.segments.len(), 2);
-        assert_eq!(
-            parsed.segments[0].command.args(),
-            ["${LSHELL_WORD:-a||b&&c}".to_string()]
-        );
+        assert_eq!(parsed.segments[0].operator, Some(Operator::Semicolon));
+
+        // $() and ${word} protect when terminated; ${} with anything
+        // else does not (upstream var_expansion is ${alnum/underscore}).
+        let parsed = parse("echo $(a|b) ; ls").expect("closed $() protects");
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].operator, Some(Operator::Semicolon));
+
+        let parsed = parse("echo ${a}b && ls").expect("${word} protects");
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].operator, Some(Operator::AndAnd));
+
+        let parsed = parse("echo ${a b} && ls").expect("${a b} does not protect");
+        assert_eq!(parsed.segments.len(), 2);
         assert_eq!(parsed.segments[0].operator, Some(Operator::AndAnd));
     }
 
     #[test]
-    fn parse_rejects_unbalanced_quotes() {
-        // Upstream scanner: 'echo "unterminated' -> None.
-        assert_eq!(parse("echo \"unterminated"), Err(ParseError::UnknownSyntax));
-        assert_eq!(parse("echo 'unterminated"), Err(ParseError::UnknownSyntax));
+    fn parse_backslash_is_not_an_escape() {
+        // Upstream grammar: backslash is an ordinary word character.
+        let parsed = parse("echo \\; ls").expect("splits at ; despite backslash");
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].operator, Some(Operator::Semicolon));
+        assert_eq!(parse("echo \\&\\& ls"), Err(ParseError::UnknownSyntax));
     }
 
     #[test]
-    fn parse_models_redirections() {
-        // Upstream keeps '2>&1' unsplit; the port models the redirect.
-        let parsed = parse("echo hi >/tmp/out 2>&1").expect("parses");
-        assert_eq!(parsed.segments.len(), 1);
-        let cmd = &parsed.segments[0].command;
-        assert_eq!(cmd.name(), Some("echo"));
-        assert_eq!(cmd.args(), ["hi".to_string()]);
+    fn parse_models_redirects_strictly() {
+        // One redirect, one target word, nothing after the target.
+        let parsed = parse("ls > out.txt").expect("parses");
         assert_eq!(
-            cmd.redirects,
-            vec![
-                Redirect {
-                    op: ">".to_string(),
-                    target: "/tmp/out".to_string(),
-                },
-                Redirect {
-                    op: "2>".to_string(),
-                    target: "&1".to_string(),
-                },
-            ]
+            parsed.segments[0].command.redirect,
+            Some(Redirect {
+                op: ">",
+                target: "out.txt".to_string()
+            })
         );
 
-        // Separate target word.
-        let parsed = parse("ls -la > out.txt").expect("parses");
+        let parsed = parse("a>b").expect("glued target parses");
         assert_eq!(
-            parsed.segments[0].command.redirects,
-            vec![Redirect {
-                op: ">".to_string(),
-                target: "out.txt".to_string(),
-            }]
+            parsed.segments[0].command.redirect,
+            Some(Redirect {
+                op: ">",
+                target: "b".to_string()
+            })
         );
 
-        // A redirect with no target fails (upstream grammar requires one).
+        let parsed = parse("ls >&1").expect(">& form parses");
+        assert_eq!(
+            parsed.segments[0].command.redirect,
+            Some(Redirect {
+                op: ">&",
+                target: "1".to_string()
+            })
+        );
+
+        let parsed = parse("ls >> out.txt").expect(">> parses");
+        assert_eq!(parsed.segments[0].command.redirect.as_ref().unwrap().op, ">>");
+
+        let parsed = parse("ls < in.txt").expect("< parses");
+        assert_eq!(parsed.segments[0].command.redirect.as_ref().unwrap().op, "<");
+
+        // Digits are word characters: 'ls 2> f' is word 2 + redirect >.
+        let parsed = parse("ls 2> err.txt").expect("parses");
+        assert_eq!(parsed.segments[0].command.args(), ["2".to_string()]);
+        assert_eq!(
+            parsed.segments[0].command.redirect,
+            Some(Redirect {
+                op: ">",
+                target: "err.txt".to_string()
+            })
+        );
+
+        // Failures pinned by the corpus.
         assert_eq!(parse("ls >"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("echo >"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("cmd > a b"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("a > b > c"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("a>2 b"), Err(ParseError::UnknownSyntax));
+        assert_eq!(parse("ls >a>b"), Err(ParseError::UnknownSyntax));
+        assert_eq!(
+            parse("echo hi >/tmp/out 2>&1"),
+            Err(ParseError::UnknownSyntax)
+        );
+        assert_eq!(parse("ls > &1"), Err(ParseError::UnknownSyntax));
     }
 
     #[test]
-    fn parse_does_not_treat_quoted_redirect_chars_as_redirects() {
+    fn parse_quoted_redirect_chars_stay_words() {
         let parsed = parse("echo \">not a redirect\"").expect("parses");
-        assert!(parsed.segments[0].command.redirects.is_empty());
+        assert!(parsed.segments[0].command.redirect.is_none());
         assert_eq!(
             parsed.segments[0].command.args(),
             [">not a redirect".to_string()]
+        );
+
+        let parsed = parse("ls > \"a b\"").expect("quoted target parses");
+        assert_eq!(
+            parsed.segments[0].command.redirect,
+            Some(Redirect {
+                op: ">",
+                target: "a b".to_string()
+            })
         );
     }
 
     #[test]
     fn parse_tokenizes_with_python_shlex_semantics() {
-        // Backslash escape joins the word (Python shlex).
+        // Backslash escape joins the word (Python shlex), unlike the
+        // upstream grammar's raw Word tokens (documented deviation).
         let parsed = parse(r"echo a\ b").expect("parses");
         assert_eq!(parsed.segments[0].command.args(), ["a b".to_string()]);
         // Single quotes keep contents literal.
         let parsed = parse("grep 'a|b' file").expect("parses");
         assert_eq!(parsed.segments[0].command.name(), Some("grep"));
-        assert_eq!(parsed.segments[0].command.args(), ["a|b".to_string(), "file".to_string()]);
+        assert_eq!(
+            parsed.segments[0].command.args(),
+            ["a|b".to_string(), "file".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_env_assignments_are_words() {
+        let parsed = parse("FOO=bar ls").expect("parses");
+        assert_eq!(parsed.segments[0].command.name(), Some("FOO=bar"));
+        let parsed = parse("FOO=bar").expect("assignment-only parses");
+        assert_eq!(parsed.segments[0].command.name(), Some("FOO=bar"));
     }
 
     #[test]
@@ -802,74 +900,6 @@ mod tests {
         assert!(parsed.validate());
     }
 
-    // ---- Corpus replay: expectations recorded from the Python original
-    // (lshell 0.11.x, pyparsing parser + top-level scanner) run on this
-    // host. Each line below was executed against the original first; the
-    // expected result is the original's. Documented divergences are
-    // marked inline. ----
-    #[test]
-    fn replay_corpus_against_recorded_original_outputs() {
-        let ok = [
-            "echo \"hello world\" && printf ok",
-            "ls",
-            "ls;",
-            "ls &",
-            "ls && ls",
-            "ls; echo done",
-            "ls | sort -u > errors.txt",
-            "echo \"hello\" &",
-            "grep 'a|b' file",
-            "tar -czf backup.tar.gz /home/user/data && mv backup.tar.gz /mnt/backup/ || echo \"Backup failed\"",
-            "find / -name \"*.py\" -print | xargs grep \"def \\\"test\\\"\"",
-            "echo ${LSHELL_WORD:-a||b&&c} && echo done",
-            "echo $(printf '%s' 'a|b') | wc -c",
-            "echo $(printf '%s' \"$(echo a|tr a b)\") | wc -c",
-            "echo \"a&&b||c\" && echo done",
-            // Divergence (documented): upstream's pyparsing grammar rejects
-            // '2>&1' forms, but upstream's own scanner keeps them whole and
-            // its test suite requires that; the port models the redirect.
-            "echo hi >/tmp/out 2>&1",
-            // Divergence (documented): upstream grammar allows at most one
-            // redirect and no words after its target; the port is lenient.
-            "cmd > a b",
-            "ls > out.txt",
-            "echo \">not a redirect\"",
-            "FOO=bar ls",
-            "echo a\\ b",
-            "echo\x00ok",
-        ];
-        for line in ok {
-            assert!(parse(line).is_ok(), "expected Ok for {line:?}");
-        }
-
-        let err = [
-            "",
-            "   ",
-            "&& ls",
-            "echo;;ls",
-            "echo ; ; ls",
-            "echo &&&& ls",
-            "echo & echo",
-            "ls & echo",
-            "ls &&",
-            "ls ||",
-            "ls |",
-            "echo >",
-            "echo \"unterminated",
-            // Divergence (documented): upstream's pyparsing grammar tolerates
-            // an unbalanced single quote as a plain word; upstream's scanner
-            // (and this port) reject it.
-            "echo 'unterminated",
-        ];
-        for line in err {
-            assert!(
-                parse(line).is_err(),
-                "expected Err for {line:?} (got {:?})",
-                parse(line)
-            );
-        }
-    }
-
     // ---- No-panic contract on weird lines ----
 
     #[test]
@@ -879,9 +909,9 @@ mod tests {
         let weird = [
             "",
             " ",
-            "\u{0}\u{1}\u{1f}",           // all stripped -> empty
-            "\\",                       // lone escape
-            "\"",                      // lone quote
+            "\u{0}\u{1}\u{1f}",
+            "\\",
+            "\"",
             "'",
             "`",
             "$(",
@@ -902,10 +932,14 @@ mod tests {
             "a &",
             "a &&& b",
             "a | | b",
+            "a&b",
+            "ls >&1",
+            "ls > &1",
+            "ls 2>&1",
+            "echo \\; ls",
         ];
         for line in weird {
             let _ = parse(line); // must not panic
         }
     }
 }
-
