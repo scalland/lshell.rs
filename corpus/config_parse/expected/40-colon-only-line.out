@@ -1,0 +1,2 @@
+ERR	Parsing
+M	Source contains parsing errors: '40-colon-only-line.conf'\n\t[line  2]: ':\\n'
