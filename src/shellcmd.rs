@@ -26,7 +26,9 @@
 //! 2. native `do_*` commands: `exit`/`quit`/`EOF` (Ctrl-D) -> `do_exit`
 //!    (`disable_exit` honoured; `EOF` writes the leading newline), `help`
 //!    -> the sorted allowed list, columnized;
-//! 3. everything else -> parse (`parser`) -> verdict (`authorizer`,
+//! 3. everything else -> configured-alias expansion (`utils.get_aliases`
+//!    subset, before authorization — upstream expands `g_line` before
+//!    `cmd_parse_execute`) -> parse (`parser`) -> verdict (`authorizer`,
 //!    strict-aware) -> path check (the `check_path` subset below) ->
 //!    builtin dispatch (`builtins::dispatch`) or process execution
 //!    (`executor::exec_cmd`);
@@ -64,7 +66,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::process;
 
@@ -226,6 +228,213 @@ fn scalar_str(value: Option<&str>, default: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Aliases (upstream `utils.get_aliases` + the `aliases` dict-literal value)
+// ---------------------------------------------------------------------------
+
+/// Unescape a Python string-literal body the same way `config::resolve`
+/// unescapes list elements (`\\`, `\'`, `\"`, `\n`, `\r`, `\t`; anything
+/// else keeps the character without the backslash — the same noted
+/// approximation). A local copy: resolve's helpers are private and this
+/// card is confined to `src/shellcmd.rs`.
+fn alias_unescape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// A Python string literal (`'...'` or `"..."`), or `None` when the text
+/// is not such a literal (an unescaped same quote inside would make
+/// `ast.literal_eval` fail — reject it).
+fn alias_string_literal(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.len() < 2 {
+        return None;
+    }
+    let quote = t.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    if !t.ends_with(quote) {
+        return None;
+    }
+    let body = &t[1..t.len() - quote.len_utf8()];
+    if body.contains(quote) {
+        return None;
+    }
+    Some(alias_unescape(body))
+}
+
+/// Parse the `aliases` config value — a Python dict *literal*
+/// (`{'ll': 'ls -l'}`) — through the minimal string-key -> string-value
+/// literal subset the loop needs (the value comes from
+/// [`effective_scalar`], so user > group > default precedence and the CLI
+/// overrides already apply). `None`/empty means no aliases (upstream
+/// default `{}`); a malformed value fails closed to no aliases — the
+/// same clean, panic-free behavior the other config scalars in this file
+/// take (`scalar_i32` -> 0, `scalar_str` -> passthrough).
+fn parse_alias_dict(value: Option<&str>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return out;
+    };
+    let Some(inner) = raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return out;
+    };
+    // Split on top-level commas only (quoted literals may contain commas).
+    let mut entries: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quote.is_some() => escaped = true,
+            q @ ('\'' | '"') if quote.is_none() => quote = Some(q),
+            q @ ('\'' | '"') if quote == Some(q) => quote = None,
+            ',' if quote.is_none() => {
+                entries.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return out; // unterminated quote: malformed
+    }
+    if !inner.trim().is_empty() {
+        entries.push(&inner[start..]);
+    }
+    for entry in &entries {
+        // `key : value` — split at the first ':' outside the quotes.
+        let mut split: Option<usize> = None;
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        for (i, b) in entry.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' if quote.is_some() => escaped = true,
+                b'\'' | b'"' if quote.is_none() => quote = Some(b),
+                b'\'' | b'"' if quote == Some(b) => quote = None,
+                b':' if quote.is_none() => {
+                    split = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(i) = split else {
+            return out; // malformed entry: fail closed, no aliases
+        };
+        let Some(key) = alias_string_literal(&entry[..i]) else {
+            return out;
+        };
+        let Some(value) = alias_string_literal(&entry[i + 1..]) else {
+            return out;
+        };
+        out.push((key, value));
+    }
+    out
+}
+
+/// Upstream `utils.random_string(10)`: the 10-character placeholder from
+/// `string.ascii_letters + string.digits` that `get_aliases` substitutes
+/// for each alias key before the alias value goes in. A local xorshift64*
+/// PRNG (seeded from the clock) keeps the crate dependency-free (D-T3
+/// pins no rand crate); the placeholder is fully replaced before the
+/// line leaves [`get_aliases`], so its exact value is unobservable —
+/// only its unlikeliness of colliding with user input matters (the same
+/// guarantee upstream's `random.choice` gives).
+fn random_placeholder() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    static STATE: AtomicU64 = AtomicU64::new(0x243F_6A88_85A3_08D3);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut state = STATE.load(Ordering::Relaxed) ^ nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut out = String::with_capacity(10);
+    for _ in 0..10 {
+        // xorshift64* step.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(ALPHABET[(state % 62) as usize] as char);
+    }
+    STATE.store(state, Ordering::Relaxed);
+    out
+}
+
+/// Upstream `utils.get_aliases` (pinned 0.11.1, `lshell/utils.py`
+/// L48-76): replace every configured alias in `line`, in config order.
+/// Each key matches as a whole token after the line start or a
+/// `;`/`&&`/`||`/`|` separator (upstream regexes
+/// `(^|;|&&|\|\||\|)\s*<re.escape(key)>([ ;&|]+|$)`); each match is
+/// replaced by a unique random placeholder *before* the alias value is
+/// substituted, so an expansion containing an alias name never
+/// re-expands (upstream's recursion protection), and the scan loop
+/// breaks when a substitution leaves the line unchanged (loop
+/// protection). Finally the remaining `;;` collapse to `;`.
+fn get_aliases(line: &str, aliases: &[(String, String)]) -> String {
+    let mut line = line.to_string();
+    for (key, value) in aliases {
+        let escaped = regex::escape(key);
+        let pattern = format!(r"(^|;|&&|\|\||\|)\s*{escaped}([ ;&\|]+|$)");
+        let reg = match regex::Regex::new(&pattern) {
+            Ok(reg) => reg,
+            // `regex::escape` output is always a valid pattern;
+            // unreachable, but fail closed rather than panic.
+            Err(_) => continue,
+        };
+        let aliaskey = random_placeholder();
+        while let Some(caps) = reg.captures(&line) {
+            let Some(full) = caps.get(0) else {
+                break;
+            };
+            let before = caps.get(1).map_or("", |m| m.as_str());
+            let after = caps.get(2).map_or("", |m| m.as_str());
+            let replacement = format!("{before} {aliaskey}{after}");
+            let mut next = String::with_capacity(line.len() + replacement.len());
+            next.push_str(&line[..full.start()]);
+            next.push_str(&replacement);
+            next.push_str(&line[full.end()..]);
+            // Upstream: `if linesave == line: break` (loop protection).
+            if next == line {
+                break;
+            }
+            line = next;
+        }
+        line = line.replace(&aliaskey, value);
+    }
+    // Upstream: `for char in [";"]: line.replace(";;", ";")` — one
+    // non-overlapping pass, exactly Rust's `str::replace`.
+    line.replace(";;", ";")
+}
+
+// ---------------------------------------------------------------------------
 // Session identity helpers (getpass.getuser / os.uname / euid)
 // ---------------------------------------------------------------------------
 
@@ -348,6 +557,10 @@ struct Session {
     warning_counter: i32,
     /// `conf["strict"]` — allow-list-miss counting mode.
     strict: bool,
+    /// `conf["aliases"]` — the ordered alias table (config order),
+    /// expanded on each line before parsing (upstream `utils.get_aliases`
+    /// in `ShellCmd.__getattr__`); empty = upstream's default `{}`.
+    aliases: Vec<(String, String)>,
     /// `conf["intro"]`.
     intro: String,
     /// `conf["prompt"]` template (default `%u`).
@@ -416,6 +629,7 @@ impl Session {
             policy,
             warning_counter: scalar_i32(lookup("warning_counter").as_deref()),
             strict: scalar_i32(lookup("strict").as_deref()) != 0,
+            aliases: parse_alias_dict(lookup("aliases").as_deref()),
             intro: scalar_str(lookup("intro").as_deref(), INTRO),
             prompt_template: scalar_str(lookup("prompt").as_deref(), "%u"),
             prompt_short: lookup("prompt_short").as_deref().map(|v| scalar_i32(Some(v))),
@@ -598,19 +812,31 @@ impl Session {
             _ => {}
         }
 
-        // Engine path: parse -> verdict -> path -> builtin/executor.
-        let ast = match parser::parse(&line) {
+        // Engine path: expand configured aliases first (upstream
+        // `utils.get_aliases` inside `ShellCmd.__getattr__`, before
+        // `cmd_parse_execute` — authorization therefore sees the
+        // expanded line), then parse -> verdict -> path ->
+        // builtin/executor. No configured aliases: the raw line flows
+        // through unchanged (pre-fix byte parity).
+        let expanded;
+        let engine_line: &str = if self.aliases.is_empty() {
+            &line
+        } else {
+            expanded = get_aliases(&stripped, &self.aliases);
+            &expanded
+        };
+        let ast = match parser::parse(engine_line) {
             Ok(ast) => ast,
             Err(ParseError::Empty) => return Action::Continue,
             Err(_) => {
-                if let Some(code) = self.unknown_syntax(&line) {
+                if let Some(code) = self.unknown_syntax(engine_line) {
                     return Action::Exit(code);
                 }
                 return Action::Continue;
             }
         };
         if !ast.validate() {
-            if let Some(code) = self.unknown_syntax(&line) {
+            if let Some(code) = self.unknown_syntax(engine_line) {
                 return Action::Exit(code);
             }
             return Action::Continue;
@@ -642,7 +868,7 @@ impl Session {
             PathOutcome::Terminated(code) => return Action::Exit(code),
         }
 
-        self.run_segment(&ast, &line)
+        self.run_segment(&ast, engine_line)
     }
 
     /// Read one line, cooked mode (upstream `input(prompt)` + the
@@ -1769,6 +1995,121 @@ mod tests {
             effective_scalar(&raw, "amy", &cli, "warning_counter").as_deref(),
             Some("1")
         );
+    }
+
+    /// The `aliases` config value: the Python dict literal through the
+    /// `effective_scalar` chain (user > group > default), plus the
+    /// fail-closed malformed handling (no aliases, never a panic).
+    #[test]
+    fn alias_dict_parsed_from_config() {
+        let raw = parse::parse_config(
+            "<t>",
+            "[default]\naliases : {'ll': 'ls -l', 'la': 'ls -a'}\n[amy]\naliases : {'x': 'echo x'}\n",
+        )
+        .unwrap();
+        let cli_none = Cli::default();
+        // [amy] overrides [default] wholesale (upstream checkconfig).
+        assert_eq!(
+            parse_alias_dict(
+                effective_scalar(&raw, "amy", &cli_none, "aliases").as_deref()
+            ),
+            vec![("x".to_string(), "echo x".to_string())]
+        );
+        // A user without their own section falls through to [default].
+        assert_eq!(
+            parse_alias_dict(
+                effective_scalar(&raw, "bob", &cli_none, "aliases").as_deref()
+            ),
+            vec![
+                ("ll".to_string(), "ls -l".to_string()),
+                ("la".to_string(), "ls -a".to_string())
+            ]
+        );
+        // Missing/empty key -> no aliases (upstream default `{}`).
+        assert!(parse_alias_dict(None).is_empty());
+        assert!(parse_alias_dict(Some("")).is_empty());
+        assert!(parse_alias_dict(Some("   ")).is_empty());
+        assert!(parse_alias_dict(Some("{}")).is_empty());
+        // Malformed values fail closed to no aliases.
+        assert!(parse_alias_dict(Some("{'ll': 'ls -l'")).is_empty());
+        assert!(parse_alias_dict(Some("[('ll', 'ls -l')]")).is_empty());
+        assert!(parse_alias_dict(Some("{'ll': 1}")).is_empty());
+        assert!(parse_alias_dict(Some("{'ll'}")).is_empty());
+        assert!(parse_alias_dict(Some("ll: ls -l")).is_empty());
+        assert!(parse_alias_dict(Some("{'ll': 'ls -l'")).is_empty());
+        assert!(parse_alias_dict(Some("{'ll': \"ls -l")).is_empty());
+    }
+
+    /// The `get_aliases` port (upstream `utils.get_aliases`): multi-command
+    /// lines, mid-pipeline expansion, the placeholder recursion protection,
+    /// `;;` collapse and config-order processing.
+    #[test]
+    fn get_aliases_expands_configured_aliases() {
+        let aliases = vec![("ll".to_string(), "ls -l".to_string())];
+
+        // Multi-command line: the alias matches as a whole token after ';'.
+        assert_eq!(get_aliases("echo a; ll", &aliases), "echo a; ls -l");
+        // Mid-pipeline: the alias matches after '|'.
+        assert_eq!(
+            get_aliases("echo a | ll b", &aliases),
+            "echo a | ls -l b"
+        );
+        // Alias at the line start (the `{before} {key}` replacement puts
+        // a single space before the placeholder even when `before` is
+        // empty — upstream's f-string does the same).
+        assert_eq!(get_aliases("ll -a", &aliases), " ls -l -a");
+        // `&&` / `||` separators.
+        assert_eq!(
+            get_aliases("true && ll", &aliases),
+            "true && ls -l"
+        );
+        // `;;` collapse (one non-overlapping pass, like Python's replace).
+        assert_eq!(
+            get_aliases("echo a;;ll", &aliases),
+            "echo a; ls -l"
+        );
+        assert_eq!(get_aliases("echo a;;;ll", &aliases), "echo a;; ls -l");
+        // Lines with no alias token are untouched apart from `;;`.
+        assert_eq!(get_aliases("echo hello", &aliases), "echo hello");
+        // Empty alias table: upstream's default `{}` is still a dict, so
+        // `get_aliases` runs and the `;;` collapse still applies (the
+        // loop skips the expansion entirely when no aliases are
+        // configured — pre-fix byte parity lives in `Session::step`).
+        let none: Vec<(String, String)> = Vec::new();
+        assert_eq!(get_aliases("echo a;;ll", &none), "echo a;ll");
+    }
+
+    /// The recursion protection: an expansion containing an alias key
+    /// never re-expands (upstream substitutes the placeholder before the
+    /// value goes in, then replaces it once).
+    #[test]
+    fn get_aliases_expansion_never_re_expands() {
+        // Self-referencing value: 'a' -> 'a a' expands once, never twice
+        // (the empty `before` group still contributes its one space).
+        let aliases = vec![("a".to_string(), "a a".to_string())];
+        assert_eq!(get_aliases("a", &aliases), " a a");
+        // An earlier alias whose value contains a LATER alias key also
+        // expands the later key (config order), while a key already
+        // processed never re-runs: 'll' -> 'ls -l' keeps the 'l' tokens.
+        let ordered = vec![
+            ("ll".to_string(), "ls -l".to_string()),
+            ("l".to_string(), "echo L".to_string()),
+        ];
+        assert_eq!(get_aliases("ll", &ordered), " ls -l");
+        // Config order decides: 'x' first turns the line into 'll', which
+        // the later 'll' alias then expands.
+        let ordered2 = vec![
+            ("x".to_string(), "ll".to_string()),
+            ("ll".to_string(), "echo hi".to_string()),
+        ];
+        assert_eq!(get_aliases("x", &ordered2), " echo hi");
+        // Reversed order: 'll' was already processed when 'x' introduces
+        // it, so no re-expansion happens.
+        let ordered3 = vec![
+            ("ll".to_string(), "echo hi".to_string()),
+            ("x".to_string(), "ll".to_string()),
+        ];
+        assert_eq!(get_aliases("x", &ordered3), " ll");
     }
 
     /// Q27: `audit_conf` populates the audit `SessionConf` from the resolved
