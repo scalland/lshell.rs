@@ -1,0 +1,81 @@
+name: fuzz-nightly
+
+# D9: the scheduled companion to D7's time-boxed fuzz runs — the standard's
+# long-check workaround. Runs the long-form fuzz campaigns (60 min per
+# target over the committed seed corpus) plus the upstream pytest oracle
+# suite (scripts/run_upstream_tests.sh), and uploads crash artifacts on
+# failure so a nightly finding is recoverable.
+#
+# Wired to the repo's default branch (main) via the schedule; the
+# workflow_dispatch escape hatch allows an on-demand long run.
+#
+# All actions are pinned to commit SHAs (Q9: no mutable tags); the tag
+# each SHA was resolved from is in the trailing comment.
+#
+# Linux-only: the port (and its fuzz targets) target Linux syscalls.
+
+on:
+  schedule:
+    - cron: "30 18 * * *"   # nightly, 18:30 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parser, authorizer]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # cargo-fuzz needs a nightly toolchain (libFuzzer); the repo's
+      # rust-toolchain.toml pins stable for the main build, so this job
+      # installs nightly itself.
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly
+
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-fuzz
+
+      - name: Long fuzz run (${{ matrix.target }}, 60 min)
+        working-directory: fuzz
+        # -max_total_time is the supported time-box flag (D7: -fuzztime is
+        # not supported by this libfuzzer-sys build). The committed seed
+        # corpus under fuzz/corpus/<target>/ is the starting point.
+        run: |
+          cargo +nightly fuzz run ${{ matrix.target }} -- \
+            -max_total_time=3600 \
+            -timeout=25 \
+            -rss_limit_mb=4096
+
+      - name: Upload crash artifacts (on failure)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: |
+            fuzz/artifacts/
+            !fuzz/artifacts/**/.gitkeep
+          if-no-files-found: ignore
+          retention-days: 30
+
+  upstream-tests:
+    name: upstream pytest oracle
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The oracle script asserts Python 3.12.3 (the pinned recording
+      # environment, D-T5); ubuntu-24.04's system python is 3.12.3.
+      - name: Run upstream pytest suite (scripts/run_upstream_tests.sh)
+        run: bash scripts/run_upstream_tests.sh
