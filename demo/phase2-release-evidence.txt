@@ -1,0 +1,24 @@
+# Phase 2 release-readiness evidence — VP Engineering (2026-12-23)
+
+## Q25 deploy-release-decoupling
+- `cutover` feature declared in Cargo.toml, OFF by default (D-T6).
+- Both builds compile: `cargo build --locked` and `cargo build --locked --features cutover` — Finished, zero errors.
+- Default integration artifact target/release/lshell.rs (commit d9a527b, 447872 B, mode 0775, no setuid) runs: prints only `lshell.rs 0.11.1`, exit 0 — flag-off behaviour.
+- Audit emission is compiled out of default builds: test audit::tests::emit_respects_disabled_flag passes (no file created even with an enabled conf); emission test cutover_emission_appends_exact_bytes_with_newline exists only under --features cutover.
+
+## Q27 observability — byte-parity evidence
+- Live diff: pinned original Python formatter (orig/lshell/lshell/audit.py, EcsJsonFormatter via log_command_event, timestamp pinned) vs lshell.rs formatter fixture (FIXTURE_ALLOWED_INFO, src/audit.rs): IDENTICAL (canonical command-authorization line, shown below).
+- audit unit suites: default build 14 passed / 0 failed; --features cutover 15 passed / 0 failed (incl. live emission test asserting emitted bytes == captured upstream line + newline).
+- No metrics/tracing endpoints: CLI binary, no service (decisions.md); operational tracing-subscriber JSON stack is follow-on card D10 / phase 5 goal; upstream audit format reproduced byte-for-byte per parity-beats-prettiness ruling.
+
+## Canonical sample audit line (original == port, byte-for-byte)
+ORIGINAL (python, pinned 0.11.1) :
+{"@timestamp": "2024-03-15T06:20:31.456Z", "ecs.version": "8.11.0", "event.action": "command_authorization", "event.category": ["authentication", "process"], "event.kind": "event", "event.outcome": "success", "event.reason": "rule ls allowed", "event.type": ["access"], "log.level": "info", "lshell.security.allowed": true, "message": "lshell command authorization decision", "process.command_line": "ls -la", "session.id": "s-42", "source.ip": "127.0.0.1", "user.name": "ceo"}
+
+PORT (rust fixture, src/audit.rs) :
+{"@timestamp": "2024-03-15T06:20:31.456Z", "ecs.version": "8.11.0", "event.action": "command_authorization", "event.category": ["authentication", "process"], "event.kind": "event", "event.outcome": "success", "event.reason": "rule ls allowed", "event.type": ["access"], "log.level": "info", "lshell.security.allowed": true, "message": "lshell command authorization decision", "process.command_line": "ls -la", "session.id": "s-42", "source.ip": "127.0.0.1", "user.name": "ceo"}
+
+DIFF: IDENTICAL
+
+## Q26 progressive-delivery
+- Two-slot entry-point swap runbook in demo/release-plan.md (phases 1-2 sections); rollback = single rename back to lshell.orig; no real login shell switches before CEO cutover.

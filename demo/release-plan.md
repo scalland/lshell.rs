@@ -87,3 +87,84 @@ No Kubernetes/service mesh here — the delivery unit is a shell binary swapped 
 - **Q15 infra-runtime-defenses — N/A per matrix.** No infrastructure, service, or
   deployment config for a CLI binary; least-privilege posture verified in code (no
   setuid/root machinery; runs as invoking user).
+
+---
+
+## Phase 2 — First pure modules and the agreed Policy interface ported with unit tests; upstream oracle suite green
+
+### What this release adds
+- **Parser port (P3)** and **audit-logging port (P4)** merged on the integration
+  branch: `src/parser.rs` (pure command-line → token/AST port, shlex-semantics) and
+  `src/audit.rs` (byte-for-byte port of upstream `EcsJsonFormatter` / ECS-aligned
+  JSON audit lines — Python `json.dumps(sort_keys=True, ensure_ascii=True)`
+  escaping, millisecond UTC ISO8601 timestamps, exact field set and truthiness
+  omissions).
+- Upstream oracle: the pinned lshell 0.11.1 pytest suite runs green in a
+  project-local venv (400 green; 3 home-dir gaps adjudicated per E1 Option A) —
+  the corpus oracle, not just a test bank (D-T5).
+- Audit side-effecting emission (append to `logpath`) is **compiled out of default
+  builds**; it exists only under `--features cutover` (D-T6 behind-flag). The pure
+  formatter is always compiled so parity tests need no flags.
+- Integration build reused: `target/release/lshell.rs` (test-lead build at commit
+  `d9a527b`, 447872 B) — runs, prints only `lshell.rs 0.11.1`, exit 0.
+
+### How to deploy without releasing (flag off)
+Flag state asserted for this phase: **`cutover` remains OFF in the default build.**
+Verified: `cargo build --locked` and `cargo build --locked --features cutover` both
+compile; the default artifact exhibits flag-off behaviour (version banner only,
+exit 0) and the default build never touches the filesystem for audit emission
+(unit test `emit_respects_disabled_flag`: no log file created even with an enabled
+conf). Nothing here is deployable as a login shell — the interactive loop
+(`shellcmd`), config resolution, authorizer and executor land in phases 3–4, and
+the binary must not be installed as a login shell before the CEO's `cutover`
+decision (`cutover switch|hold`).
+
+### Canary / blue-green steps (two-slot entry-point swap)
+Unchanged from Phase 1 and re-confirmed for this phase: Slot A (the Python
+original `lshell`, tag 0.11.1) stays the login shell for every user and is never
+touched before CEO cut-over. Post-approval only: install `target/release/lshell.rs`
+to `/usr/local/bin/lshell.rs` (0755, root-owned, no setuid), point exactly one
+canary account at it, observe parity/audit/latency, then blue-green swap the
+`lshell` entry (rename original → `lshell.orig`, symlink the new binary). Rollback
+is a single rename back; the original is never deleted. No real login shell
+switches before CEO cut-over.
+
+### SLO checks that trigger rollback
+Same canary triggers as Phase 1, all still binding:
+- Any audit-log line diverging from the pinned original's format → rollback
+  (parity is a release blocker; security sensitivity HIGH).
+- Any panic/crash or clean-exit violation on the canary → rollback.
+- Startup/prompt latency p95 > 100 ms or worse than recorded Python lshell mean
+  → rollback and re-profile (Q24 budget).
+- Any allow/deny verdict mismatch → immediate rollback (security failure).
+
+### Dashboards / alerts to watch
+None — CLI binary, no service surface, no metrics/tracing endpoints (per
+decisions.md). Watch instead: canary session transcripts, exit codes, audit log
+lines byte-diffed against the recorded original, and hyperfine startup results.
+The operational `tracing`/`tracing-subscriber` JSON stack is a follow-on card
+(D10) with the phase-5 tracing goal; upstream's audit format stays byte-for-byte
+(parity beats prettiness).
+
+### Flag-removal follow-up
+Card noted (post-cut-over), unchanged: remove the `cutover` feature gate and env
+check once the CEO decides `cutover switch`. Until then the kill switch is "keep
+the flag off" / swap the two-slot entry back to `lshell.orig`.
+
+### Release-stage gate verification (this phase)
+- **Q25 deploy-release-decoupling — pass.** Feature exists, OFF by default; both
+  build configurations compile; default run is banner-only; emission test-gated;
+  kill switch and removal card documented above.
+- **Q26 progressive-delivery — pass.** Two-slot swap runbook above; rollback =
+  single rename; no real login shell switches before CEO cut-over.
+- **Q27 observability — pass.** Byte-parity evidence: live diff of the pinned
+  original Python formatter (`EcsJsonFormatter` via `log_command_event`, timestamp
+  pinned) against the `lshell.rs` formatter output = **IDENTICAL** canonical
+  command-authorization line; audit unit suites green in both flag states
+  (14/14 default, 15/15 cutover incl. live-emission byte test); no
+  metrics/tracing endpoints (CLI binary). Evidence:
+  `demo/phase2-release-evidence.txt`.
+- **Q15 infra-runtime-defenses — N/A per matrix.** No service, network surface, or
+  deployment config exists for this CLI binary; least-privilege in the delivery
+  artifact re-verified: `target/release/lshell.rs` mode 0775, **no setuid/setgid
+  bits**, runs as the invoking user, no root/privilege machinery in `src/`.
