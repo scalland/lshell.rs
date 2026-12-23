@@ -274,6 +274,14 @@ then the kill switch is "keep the flag off" / swap the two-slot entry back to
   reproduces the recorded artifact byte-for-byte (446488 B, sha256
   `6f6c13d3…`; see the digest-recorder observation in
   `demo/phase4-release-evidence.txt`).
+- **Audit emission wired (D15, `06a9843`, merged `318eaa8`)**: the session
+  loop now emits the upstream audit lines at the denial decision points with
+  upstream's directory + `logfilename` + `loglevel>0` semantics
+  (`logpath` is a log DIRECTORY; file `<logpath>/<logfilename|user>.log`,
+  chmod 0660, OSError tolerated — checkconfig.py L247-295). Default build
+  unchanged byte-for-byte (emission is cutover-gated). This closes the Q27
+  gap found in the first release-readiness pass; re-verification evidence in
+  `demo/phase4-release-evidence-q27-recheck.txt`.
 
 ### How to deploy without releasing (flag off)
 Flag state asserted for this phase, verified live: **`cutover` is OFF in the
@@ -293,10 +301,11 @@ never touched before CEO cut-over. Post-approval only: install
 (0755, root-owned, no setuid), point exactly one canary account at it (with
 `LSHELL_CUTOVER=1`), observe parity/audit/latency, then blue-green swap the
 `lshell` entry (rename original → `lshell.orig`, symlink the new binary).
-Rollback = single rename back; the original is never deleted. **Before any
-canary: close the Q27 gap below (audit emission unwired) and the flaky-test
-finding — a canary session of this build would produce no security audit
-lines.**
+Rollback = single rename back; the original is never deleted. The Q27
+canary stop condition from the first pass (audit log empty) is now closed:
+the flag-on build emits audit lines (see gate verification below), but the
+residual emit-point coverage gap in the Q27 note must be wired before any
+canary session so the audit trail is complete.
 
 ### SLO checks that trigger rollback
 Same canary triggers, all still binding:
@@ -312,9 +321,8 @@ Same canary triggers, all still binding:
 None — CLI binary, no service surface, no metrics/tracing endpoints
 (decisions.md). Watch: canary session transcripts, exit codes, audit log
 lines byte-diffed against the recorded original, hyperfine startup results.
-Note for the canary: until the Q27 remediation ships, the flag-on build
-emits NO audit lines at runtime — treat "audit log empty during canary" as a
-stop condition, not a pass.
+The flag-on build now emits audit lines (Q27 re-verified below); still treat
+"audit log empty during a canary denial" as a stop condition, not a pass.
 
 ### Flag-removal follow-up
 Card noted (post-cut-over), unchanged: remove the `cutover` feature gate and
@@ -329,20 +337,28 @@ then the kill switch is "keep the flag off" / swap the two-slot entry back to
   documented. Evidence: `demo/phase4-release-evidence.txt`.
 - **Q26 progressive-delivery — pass.** Two-slot swap runbook above; rollback =
   single rename; no real login shell switches before CEO cut-over.
-- **Q27 observability — FAIL (gap).** The running flag-on app emits no audit
-  lines: `audit::log_security_event` has no call sites outside `src/audit.rs`
-  — the session loop never wires emission — while the pinned original with
-  `security_audit_json=1` emits ECS JSON lines live (captured side-by-side,
-  evidence file). Emission semantics also diverge (port treats `logpath` as
-  the file; upstream uses directory + `logfilename` + `loglevel>0` gating).
-  Formatter byte-parity holds (phases 2–3), but the release artifact does not
-  produce structured logs at runtime. Remediation: wire audit emission into
-  the loop with the phase-5 operational-tracing card (D10), extend the corpus
-  with an audit-enabled case, re-verify.
+- **Q27 observability — pass (re-verified after D15, `318eaa8`).** The first
+  pass at `add2f71` failed this gate (no audit lines at runtime; emission
+  unwired; logpath semantics diverged). D15 wired emission into the session
+  loop with upstream's directory + `logfilename` + `loglevel>0` semantics.
+  Live side-by-side re-verification (pexpect PTY, `security_audit_json=1`,
+  `loglevel=2`, denied `rm foo`): the port's critical
+  `lshell: forbidden command: "rm"` ECS JSON line is **byte-identical** to
+  the pinned original's line after dynamic-field normalisation; the log file
+  lands at `<logpath>/<logfilename>.log` as upstream does. Cutover lib audit
+  suite 22/22, audit_format corpus 6/6 green. No metrics/tracing endpoints
+  (CLI binary, per decisions.md). Evidence:
+  `demo/phase4-release-evidence-q27-recheck.txt`.
+  **Residual gap (must-fix before canary, not a gate failure):** the port
+  does not yet emit the original's other audit points — session-start
+  `"Logged in"` (shellcmd.py:60), warning-counter `"lshell: user warned,
+  counter: N"` (sec.py:85), and the host-dependent noexec containment
+  lines. Wire before any canary so the audit trail is complete (folds into
+  D10, phase 5).
 - **Q15 infra-runtime-defenses — N/A per matrix.** No infrastructure/service/
   deployment config for this CLI binary; least-privilege in the artifact
-  re-verified: mode 0775, no setuid/setgid bits, runs as the invoking user,
-  no privilege machinery in `src/`.
+  re-verified at this HEAD: no setuid/setgid bits, runs as the invoking
+  user, no privilege machinery in `src/`.
 
 ### Must-fix before cut-over (release-readiness findings, not gate ids)
 1. **Flaky test suite**: `cargo test` is non-deterministic — builtins tests
@@ -353,4 +369,9 @@ then the kill switch is "keep the flag off" / swap the two-slot entry back to
    pre-parse). Fix: serialise/decouple cwd-touching tests; align the parser
    or the property with the verified upstream contract. Details and repro in
    `demo/phase4-release-evidence.txt`.
-2. **Audit-emission wiring (Q27)** as above — blocks the canary, not the tag.
+2. **Audit emit-point coverage (residual of the Q27 fix)**: D15 wired the
+   denial lines; the original's session-start `"Logged in"`, warning-counter
+   `"lshell: user warned, counter: N"`, and noexec containment lines are
+   still not emitted. Wire before any canary session (D10, phase 5) and
+   extend the corpus with an audit-enabled case. Details in
+   `demo/phase4-release-evidence-q27-recheck.txt`.

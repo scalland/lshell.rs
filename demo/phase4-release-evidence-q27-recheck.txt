@@ -1,0 +1,56 @@
+# Phase 4 release-readiness RE-CHECK — Q27 after D15 (2026-12-23, VP Engineering)
+
+Branch: tech-team/20261223-141009-port-https-github-com-ghantoos, HEAD 318eaa8
+(merge of D15 `06a9843` "wire audit emission into the shellcmd loop").
+Supersedes the Q27 FAIL recorded at add2f71 in demo/phase4-release-evidence.txt.
+
+## Build hand-off
+- Recorded integration build is at add2f71; D15 changed src/audit.rs and
+  src/shellcmd.rs, so REBUILD was required. Fresh `cargo build --release`
+  (default): 446488 B, sha256 6f6c13d301a6bf2ec47c852ec63cf327c9ffb20c36ae46c9bd766b4d2025b4bc
+  — byte-identical to the previous default artifact (D15 is fully cfg-gated;
+  default build unchanged, as the commit claims).
+- Cutover build: `cargo build --release --locked --features cutover`, artifact
+  kept at /tmp/lshell-cutover (942864 B).
+
+## Q27 live re-verification (pexpect PTY sessions, both binaries side by side)
+Config: [global] security_audit_json=1, logpath=<tmpdir>, loglevel=2,
+logfilename=q27.log; [default] allowed=['ls','echo'], strict=1,
+warning_counter=2. Session: prompt -> `rm foo` (denied) -> `exit`.
+
+- ORIGINAL (pinned 0.11.1, .venv-upstream, PYTHONPATH=orig/lshell) wrote
+  /tmp/q27-ORIGINAL-*/q27.log.log — 5 ECS JSON lines (after normalising
+  @timestamp/session.id/source.ip):
+  1. error  "lshell: disabling incompatible noexec library: /usr/libexec/sudo/sudo_noexec.so"
+  2. error  "lshell: noexec library not found"
+  3. error  "Logged in"
+  4. critical "lshell: forbidden command: \"rm\""
+  5. error  "lshell: user warned, counter: 1"
+- PORT (cutover build, LSHELL_CUTOVER=1) wrote
+  /tmp/q27-PORT-*/q27.log.log — 1 ECS JSON line:
+  critical "lshell: forbidden command: \"rm\"" — BYTE-IDENTICAL to the
+  original's line 4 after dynamic-field normalisation.
+- Directory semantics verified live: logpath treated as DIRECTORY, file
+  `<logpath>/<logfilename>.log` (q27.log.log), loglevel>0 gate — matching
+  upstream checkconfig.py (the previous divergence is fixed).
+- Unit evidence: cutover lib audit suite 22/22 green; audit_format corpus
+  6/6 green.
+
+## Verdict
+The running flag-on artifact now produces structured JSON audit lines with
+upstream byte format and upstream directory/level semantics (previous gap
+closed). Residual coverage gap (must-fix before canary, not a gate): the
+port does not yet emit the original's other audit points — session-start
+"Logged in" (shellcmd.py:60) and warning-counter "lshell: user warned,
+counter: N" (sec.py:85); the two noexec lines are host-dependent containment
+messages. Wire these before any canary session so the audit trail is
+complete.
+
+## Flag states re-verified at this HEAD (Q25)
+- Default build, no env: banner-only `lshell.rs 0.11.1`, exit 0.
+- Default build, LSHELL_CUTOVER=1: banner-only, exit 0 (cannot be enabled).
+- Cutover build, env unset: banner-only, exit 0 (both halves required).
+- Cutover build, env set: interactive session runs end-to-end.
+- Missing config -> clean error, exit 1, no panic.
+- Artifact least privilege: modes 0775/0755-class, NO setuid/setgid bits,
+  runs as invoking user (Q15 N/A per matrix; verified anyway).
