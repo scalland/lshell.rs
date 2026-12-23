@@ -1,0 +1,145 @@
+name: release
+
+# Fires only when VERSION changes on the integration branches, so ordinary
+# commits never produce a release. `workflow_dispatch` is the manual escape
+# hatch (re-cut a release, or build a branch without touching VERSION).
+#
+# Adapted from the Zoptimizer release workflow for lshell.rs:
+#  - Linux-only matrix: the port uses nix + signalfd (Linux-only syscalls)
+#    and the project goal is a Linux-only CLI, so darwin/windows runners
+#    are intentionally absent (their builds would fail).
+#  - The smoke test checks the pinned banner ("lshell.rs 0.11.1"), not a
+#    VERSION comparison: the banner reports the *upstream* version by design
+#    (parity), and the binary carries no baked-in commit (no build.rs), so
+#    the provenance check is intentionally omitted.
+on:
+  push:
+    branches: [main, master]
+    paths: ["VERSION"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: lshell.rs
+
+jobs:
+  version:
+    name: read VERSION
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        name: Validate semver
+        run: |
+          set -euo pipefail
+          chmod +x tools/check_version.sh
+          v="$(tools/check_version.sh VERSION)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          echo "releasing $v from ${GITHUB_REF_NAME}"
+
+  build:
+    name: ${{ matrix.os }}/${{ matrix.arch }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners only, Linux only (see header note).
+          - { os: linux, arch: amd64, runner: ubuntu-24.04 }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.os }}-${{ matrix.arch }}
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p lshell_rs --bin lshell_rs
+          src="target/release/lshell_rs"
+          out="${BIN}_${{ needs.version.outputs.version }}_${{ matrix.os }}_${{ matrix.arch }}"
+          mkdir -p dist
+          cp "$src" "dist/$out"
+          ls -l "dist/$out"
+
+      - name: Smoke test — the binary runs and reports the pinned banner
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(ls dist/*)"
+          got="$("$out" 2>&1 | head -1)"
+          case "$got" in
+            "lshell.rs 0.11.1"*) echo "ok: banner '$got'" ;;
+            *) echo "::error::unexpected banner '$got' (want 'lshell.rs 0.11.1')"; exit 1 ;;
+          esac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: publish v${{ needs.version.outputs.version }}
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify the asset set is complete and correctly named
+        run: |
+          set -euo pipefail
+          v="${{ needs.version.outputs.version }}"
+          missing=0
+          for arch in amd64 arm64; do
+            f="dist/${BIN}_${v}_linux_${arch}"
+            if [ -f "$f" ]; then
+              echo "ok   $f ($(stat -c%s "$f") bytes)"
+            else
+              echo "::error::missing $f"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || { ls -l dist; exit 1; }
+          ( cd dist && sha256sum ./* > SHA256SUMS && cat SHA256SUMS )
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ env.BIN }} ${{ needs.version.outputs.version }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            Binaries are built natively from `VERSION` = `${{ needs.version.outputs.version }}`
+            at commit `${{ github.sha }}` (Linux-only: the port uses nix + signalfd).
+            Verify the download with `SHA256SUMS`.
+
+            | asset | target |
+            |---|---|
+            | `lshell.rs_${{ needs.version.outputs.version }}_linux_amd64`   | x86_64-unknown-linux-gnu |
+            | `lshell.rs_${{ needs.version.outputs.version }}_linux_arm64`   | aarch64-unknown-linux-gnu |
+
+            Each binary is smoke-tested on its own runner: it must print the pinned
+            banner `lshell.rs 0.11.1` (the upstream version, by parity design).
