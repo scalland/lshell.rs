@@ -280,13 +280,18 @@ pub(crate) fn py_expanduser(path: &str) -> String {
     } else {
         // SAFETY: getpwnam reads the password database; the returned pointer
         // and its fields live until the next libc password call. We copy the
-        // name out immediately.
+        // home directory out immediately. The name is NUL-terminated via
+        // CString (a bare &str slice is NOT NUL-terminated — passing
+        // `as_ptr` would read past the end).
+        let Ok(user_c) = std::ffi::CString::new(user) else {
+            return path.to_string();
+        };
         unsafe {
-            let pw = nix::libc::getpwnam(user.as_ptr() as *const _);
+            let pw = nix::libc::getpwnam(user_c.as_ptr());
             if pw.is_null() {
                 None
             } else {
-                std::ffi::CStr::from_ptr((*pw).pw_name)
+                std::ffi::CStr::from_ptr((*pw).pw_dir)
                     .to_string_lossy()
                     .into_owned()
                     .into()
@@ -1618,6 +1623,30 @@ mod tests {
         assert_eq!(py_expanduser("/abs"), "/abs");
         // Unknown user: upstream raises KeyError; the port stays clean.
         assert_eq!(py_expanduser("~lshell_p8_nouser/x"), "~lshell_p8_nouser/x");
+    }
+
+    /// Regression (P10): the known-user branch must return the user's
+    /// HOME DIRECTORY (pw_dir, NUL-terminated name into getpwnam) — not
+    /// the username, and not a read past the &str slice end.
+    #[test]
+    fn expanduser_known_user_returns_home_dir() {
+        // The expected home straight from /etc/passwd (no libc mirror).
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let expected = passwd
+            .lines()
+            .filter_map(|line| line.split(':').next().map(|name| (name, line)))
+            .find(|(name, _)| *name == "root")
+            .map(|(_, line)| {
+                line.split(':')
+                    .nth(5)
+                    .unwrap_or_default()
+                    .to_string()
+            });
+        let Some(expected) = expected.filter(|h| !h.is_empty()) else {
+            return; // no root entry: nothing to assert
+        };
+        assert_eq!(py_expanduser("~root"), expected);
+        assert_eq!(py_expanduser("~root/x"), format!("{}/x", expected));
     }
 
     #[test]

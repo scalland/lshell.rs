@@ -1,0 +1,6 @@
+You are in a limited shell.
+Type '?' or 'help' to get the list of allowed commands
+sam:~$ 
+sam:~$ echo ctrl-c-alive
+ctrl-c-alive
+sam:~$ exit
