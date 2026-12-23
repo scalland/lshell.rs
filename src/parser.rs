@@ -204,7 +204,7 @@ pub fn clean_input(line: &str) -> String {
 /// whitespace `_clean_input` keeps. Anything else (non-ASCII, DEL)
 /// fails the parse.
 fn is_grammar_char(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r') || (' ' <= c && c <= '\u{7e}')
+    matches!(c, '\t' | '\n' | '\r') || (' '..='\u{7e}').contains(&c)
 }
 
 /// A raw token from the top-level scan: a command segment (a raw char

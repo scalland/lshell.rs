@@ -1,0 +1,21 @@
+{
+  "id": "journey-01-login-prompt",
+  "description": "Login: spawn the restricted shell, observe the intro banner and the first prompt. The recorder terminates the child after the prompt; no commands are sent.",
+  "config": "lshell-journeys.conf",
+  "cli_args": [],
+  "steps": [],
+  "spawn": {
+    "argv": [
+      "<python 3.12.3>",
+      "orig/lshell/bin/lshell",
+      "--config",
+      "<corpus/cases/journeys/lshell-journeys.conf>"
+    ],
+    "cwd": "<fresh temp dir; also exported as HOME>",
+    "env_notes": "SSH_*/SSH_ORIGINAL_COMMAND/LSHELL_ARGS/LSHELL_SESSION_ID/LPS1 removed"
+  },
+  "timeout": 10,
+  "expect_after_spawn": "<user>:~\\$  (prompt; regex, not literal)",
+  "transcript": "journey-01-login-prompt.out",
+  "exit_status": "journey-01-login-prompt.exit"
+}
