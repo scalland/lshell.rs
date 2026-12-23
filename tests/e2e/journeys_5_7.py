@@ -190,26 +190,37 @@ def journey_5(binary):
             elif b"T9-MARKER" not in transcript:
                 detail = "alias 'll' did not expand to 'ls -l' (marker not listed)"
 
-            # 5b. violation-count limit: first violation warns with the
-            # remaining count; second terminates (exit 1).
+            # 5b. violation-count limit. Upstream sec.py::warn_count
+            # decrements FIRST and terminates only when the counter goes
+            # below zero, so with warning_counter : 2 the session survives
+            # two violations ("1 violation remaining", then "0 violations
+            # remaining") and terminates on the THIRD (exit 1) — the
+            # recorded corpus journey-04 (counter=1, terminate on the 2nd)
+            # pins exactly this semantics.
             if not detail:
                 child.sendline(b"rm t9-violation-one")
                 child.expect(pre)
                 transcript += child.before or b""
                 if b'lshell: forbidden command: "rm"' not in transcript:
                     detail = "strict mode did not count 'rm' as forbidden"
-                elif b"1 violations remaining before session termination" not in transcript:
-                    detail = "warning_counter did not count down (expected '1 violations remaining')"
+                elif b"1 violation remaining before session termination" not in transcript:
+                    detail = "warning_counter did not count down (expected '1 violation remaining'; singular at exactly 1, per upstream sec.py violation_label and the recorded corpus)"
                 else:
                     child.sendline(b"rm t9-violation-two")
-                    child.expect(pexpect.EOF)
+                    child.expect(pre)
                     transcript += child.before or b""
-                    if b"session terminated: warning limit exceeded" not in transcript:
-                        detail = "session did not terminate at the warning limit"
+                    if b"0 violations remaining before session termination" not in transcript:
+                        detail = "second violation did not warn '0 violations remaining' (upstream decrements first, terminates below zero)"
                     else:
-                        child.close()
-                        if child.exitstatus != 1:
-                            detail = f"termination exit status {child.exitstatus}, expected 1"
+                        child.sendline(b"rm t9-violation-three")
+                        child.expect(pexpect.EOF)
+                        transcript += child.before or b""
+                        if b"session terminated: warning limit exceeded" not in transcript:
+                            detail = "session did not terminate at the warning limit"
+                        else:
+                            child.close()
+                            if child.exitstatus != 1:
+                                detail = f"termination exit status {child.exitstatus}, expected 1"
         except pexpect.TIMEOUT:
             detail = detail or f"timeout in journey 5a/5b: {detail}"
         finally:
