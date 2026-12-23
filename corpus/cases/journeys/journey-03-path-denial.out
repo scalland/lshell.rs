@@ -1,0 +1,6 @@
+You are in a limited shell.
+Type '?' or 'help' to get the list of allowed commands
+sam:~$ ls ~root
+lshell: forbidden path: "/root/"
+lshell: warning: 1 violation remaining before session termination
+sam:~$ exit

@@ -1,0 +1,30 @@
+{
+  "id": "journey-02-blocked-command",
+  "description": "Blocked command: 'rm' is outside the allowed list, so the line is refused with a forbidden-command message and a remaining-violations warning. The session then exits cleanly.",
+  "config": "lshell-journeys.conf",
+  "cli_args": [],
+  "steps": [
+    {
+      "send": "rm -rf /tmp/lshell-journey-blocked",
+      "expect": "prompt"
+    },
+    {
+      "send": "exit",
+      "expect": "eof"
+    }
+  ],
+  "spawn": {
+    "argv": [
+      "<python 3.12.3>",
+      "orig/lshell/bin/lshell",
+      "--config",
+      "<corpus/cases/journeys/lshell-journeys.conf>"
+    ],
+    "cwd": "<fresh temp dir; also exported as HOME>",
+    "env_notes": "SSH_*/SSH_ORIGINAL_COMMAND/LSHELL_ARGS/LSHELL_SESSION_ID/LPS1 removed"
+  },
+  "timeout": 10,
+  "expect_after_spawn": "<user>:~\\$  (prompt; regex, not literal)",
+  "transcript": "journey-02-blocked-command.out",
+  "exit_status": "journey-02-blocked-command.exit"
+}

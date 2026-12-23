@@ -1,0 +1,30 @@
+{
+  "id": "journey-03-path-denial",
+  "description": "Path denial: 'ls ~root' targets /root, outside the allowed roots (home only by default), so the line is refused with a forbidden-path message. The session then exits cleanly.",
+  "config": "lshell-journeys.conf",
+  "cli_args": [],
+  "steps": [
+    {
+      "send": "ls ~root",
+      "expect": "prompt"
+    },
+    {
+      "send": "exit",
+      "expect": "eof"
+    }
+  ],
+  "spawn": {
+    "argv": [
+      "<python 3.12.3>",
+      "orig/lshell/bin/lshell",
+      "--config",
+      "<corpus/cases/journeys/lshell-journeys.conf>"
+    ],
+    "cwd": "<fresh temp dir; also exported as HOME>",
+    "env_notes": "SSH_*/SSH_ORIGINAL_COMMAND/LSHELL_ARGS/LSHELL_SESSION_ID/LPS1 removed"
+  },
+  "timeout": 10,
+  "expect_after_spawn": "<user>:~\\$  (prompt; regex, not literal)",
+  "transcript": "journey-03-path-denial.out",
+  "exit_status": "journey-03-path-denial.exit"
+}
