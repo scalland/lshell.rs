@@ -100,16 +100,35 @@ const SHELL_BUILTINS: [&str; 22] = [
 // ---------------------------------------------------------------------------
 
 /// CLI options the loop needs: the config file and the `--<param> <value>`
-/// overrides (upstream `CheckConfig(args)` applies them over the file).
+/// overrides (upstream `CheckConfig(args)` applies them over the file),
+/// plus the help/version flags upstream's getopt handles before the
+/// config is read (`-h`/`--help` -> usage, exit 0; `--version`).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Cli {
     configfile: Option<String>,
     overrides: Vec<(String, String)>,
+    help: bool,
+    version: bool,
 }
 
-/// Parse `--config <file>` and `--<key> <value>` pairs; other flags are
-/// ignored (upstream `--help`/`--version`/subcommands are out of the
-/// interactive loop's scope; recorded gap).
+/// Upstream `variables.USAGE`, main block only: the `policy-show`,
+/// `setup-system` and `harden-init` subcommand blocks are excluded scope
+/// (root-only host-setup modules and the policy mode are not ported).
+/// `utils.usage` writes it to stderr; the port keeps the stream and the
+/// exit codes (`-h`/`--help` -> 0, missing config -> 1).
+const USAGE: &str = concat!(
+    "Usage: lshell.rs [OPTIONS]\n",
+    "  --config <file>   : Config file location (default /etc/lshell.conf)\n",
+    "  --<param> <value> : where <param> is *any* config file parameter\n",
+    "  --security_audit_json=<0|1> : Emit structured JSON/ECS security audit events\n",
+    "  -h, --help        : Show this help message\n",
+    "  --version         : Show version\n",
+);
+
+/// Parse `--config <file>`, `--<key> <value>` pairs, and the help/version
+/// flags. Upstream's getopt handles `-h`/`--help`/`--version` here, before
+/// the config file is touched (checkconfig.py `getoptions`); the subcommand
+/// forms (`policy-show` etc.) are excluded scope and stay ignored.
 fn parse_cli(args: &[String]) -> Cli {
     let mut cli = Cli::default();
     let mut i = 0;
@@ -122,6 +141,10 @@ fn parse_cli(args: &[String]) -> Cli {
                 cli.configfile = Some(next.clone());
                 i += 1;
             }
+        } else if arg == "-h" || arg == "--help" {
+            cli.help = true;
+        } else if arg == "--version" {
+            cli.version = true;
         } else if let Some(key) = arg.strip_prefix("--") {
             // `--<key> <value>`: the override pair (upstream conf params).
             if let Some(next) = args.get(i + 1) {
@@ -1810,10 +1833,31 @@ fn missing_executable(executable: &str) -> Option<String> {
 /// exit code. Upstream `cli.main` + `ShellCmd.cmdloop` end-to-end.
 pub fn run_main(args: Vec<String>) -> i32 {
     let cli = parse_cli(&args);
+    // Upstream `CheckConfig.getoptions` handles -h/--help/--version
+    // before the config file is touched: usage (or version) on stderr,
+    // exit 0. The config is never read for these flags.
+    if cli.help {
+        eprint!("{USAGE}");
+        return 0;
+    }
+    if cli.version {
+        // upstream `utils.version`: "lshell-<ver> - Limited Shell" on
+        // stderr, exit 0; the port reports its own identity.
+        eprintln!("lshell.rs {} - Limited Shell", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     let configfile = cli
         .configfile
         .clone()
         .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
+
+    // Upstream `check_config_file_exists`: a missing config file is the
+    // exact message + usage, exit 1 — not a raw IO error.
+    if !std::path::Path::new(&configfile).exists() {
+        eprintln!("lshell: config file doesn't exist");
+        eprint!("{USAGE}");
+        return 1;
+    }
 
     let content = match std::fs::read_to_string(&configfile) {
         Ok(c) => c,
@@ -1970,6 +2014,39 @@ mod tests {
         assert_eq!(parse_cli(&args).configfile.as_deref(), Some("/tmp/y.conf"));
     }
 
+    /// `-h`/`--help`/`--version` parse as flags, not config overrides
+    /// (upstream getopt handles them in `getoptions`, checkconfig.py).
+    #[test]
+    fn cli_parses_help_and_version_flags() {
+        for flag in ["-h", "--help"] {
+            let args: Vec<String> = [flag].iter().map(|s| s.to_string()).collect();
+            let cli = parse_cli(&args);
+            assert!(cli.help, "{flag} must set help");
+            assert!(!cli.version, "{flag} must not set version");
+            assert!(cli.overrides.is_empty(), "{flag} must not become an override");
+        }
+        let args: Vec<String> = ["--version"].iter().map(|s| s.to_string()).collect();
+        let cli = parse_cli(&args);
+        assert!(cli.version, "--version must set version");
+        assert!(!cli.help, "--version must not set help");
+        assert!(cli.overrides.is_empty(), "--version must not become an override");
+    }
+
+    /// run_main contract for the CLI flags: help -> usage, exit 0;
+    /// version -> exit 0; a missing config file -> exit 1 (the config is
+    /// never read for help/version).
+    #[test]
+    fn run_main_handles_help_version_and_missing_config() {
+        assert_eq!(run_main(vec!["-h".to_string()]), 0, "-h must exit 0");
+        assert_eq!(run_main(vec!["--help".to_string()]), 0, "--help must exit 0");
+        assert_eq!(run_main(vec!["--version".to_string()]), 0, "--version must exit 0");
+        assert_eq!(
+            run_main(vec!["--config".to_string(), "/nonexistent/lshell-x.conf".to_string()]),
+            1,
+            "missing config must exit 1"
+        );
+    }
+
     /// Effective scalar precedence: [default] < [user] < CLI override.
     #[test]
     fn effective_scalar_precedence() {
@@ -1990,6 +2067,8 @@ mod tests {
         let cli = Cli {
             configfile: None,
             overrides: vec![("warning_counter".to_string(), "1".to_string())],
+            help: false,
+            version: false,
         };
         assert_eq!(
             effective_scalar(&raw, "amy", &cli, "warning_counter").as_deref(),
