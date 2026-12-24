@@ -8,10 +8,13 @@ name: release
 #  - Linux-only matrix: the port uses nix + signalfd (Linux-only syscalls)
 #    and the project goal is a Linux-only CLI, so darwin/windows runners
 #    are intentionally absent (their builds would fail).
-#  - The smoke test checks the pinned banner ("lshell.rs 0.11.1"), not a
-#    VERSION comparison: the banner reports the *upstream* version by design
-#    (parity), and the binary carries no baked-in commit (no build.rs), so
-#    the provenance check is intentionally omitted.
+#  - The smoke test exercises a full restricted-shell session end-to-end
+#    (intro banner, allowed command, exact upstream denial + warning
+#    countdown for a forbidden command, clean exit). Since the CEO cut-over
+#    (2026-12-24, board `cutover switch`) the `cutover` feature is a DEFAULT
+#    feature, so default builds are the working shell; the phase-1 stub
+#    (banner only) only exists with --no-default-features and is not what
+#    ships.
 on:
   push:
     branches: [main, master]
@@ -77,16 +80,46 @@ jobs:
           cp "$src" "dist/$out"
           ls -l "dist/$out"
 
-      - name: Smoke test — the binary runs and reports the pinned banner
+      - name: Smoke test — a full restricted-shell session runs end-to-end
         shell: bash
         run: |
           set -euo pipefail
-          out="$(ls dist/*)"
-          got="$("$out" 2>&1 | head -1)"
+          # absolute: the session subshell cds to $HOME before invoking it
+          out="$PWD/$(ls dist/*)"
+          conf="$(mktemp --suffix=.conf)"
+          cat > "$conf" <<'EOF'
+          [global]
+          logpath : /tmp/lshell-smoke-logs
+          loglevel : 0
+
+          [default]
+          allowed : ['ls']
+          forbidden : []
+          strict : 1
+          warning_counter : 2
+          EOF
+          # Run from $HOME so the cwd passes the path ACL (upstream rule:
+          # with no `path` config, home is the only allowed root).
+          # `rm -rf /` is denied by the command ACL before execution —
+          # it never runs.
+          set +e
+          got="$(cd "$HOME" && printf 'ls\nrm -rf /\nexit\n' | "$out" --config "$conf" 2>&1)"
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || { echo "::error::session exited $rc (want 0)"; exit 1; }
           case "$got" in
-            "lshell.rs 0.11.1"*) echo "ok: banner '$got'" ;;
-            *) echo "::error::unexpected banner '$got' (want 'lshell.rs 0.11.1')"; exit 1 ;;
+            *"You are in a limited shell."*) : ;;
+            *) echo "::error::intro banner missing from session output"; exit 1 ;;
           esac
+          case "$got" in
+            *'lshell: forbidden command: "rm"'*) : ;;
+            *) echo "::error::upstream denial message missing from session output"; exit 1 ;;
+          esac
+          case "$got" in
+            *"1 violation remaining before session termination"*) : ;;
+            *) echo "::error::warning countdown missing from session output"; exit 1 ;;
+          esac
+          echo "ok: session ran end-to-end (intro, allowed cmd, exact denial, clean exit)"
 
       # Package a per-arch .deb so Ubuntu/Debian users can `apt install` (or
       # `dpkg -i`) lshell.rs directly. The *package* name is `lshell-rs`
@@ -181,7 +214,8 @@ jobs:
             | `lshell-rs_${{ needs.version.outputs.version }}_amd64.deb`     | Ubuntu/Debian amd64 — installs `/usr/bin/lshell.rs` |
             | `lshell-rs_${{ needs.version.outputs.version }}_arm64.deb`     | Ubuntu/Debian arm64 — installs `/usr/bin/lshell.rs` |
 
-            Each binary is smoke-tested on its own runner: it must print the pinned
-            banner `lshell.rs 0.11.1` (the upstream version, by parity design).
+            Each binary is smoke-tested on its own runner with a full restricted-shell
+            session: intro banner, an allowed command, the exact upstream denial and
+            warning countdown for a forbidden command, and a clean exit.
             The `.deb` packages install the `lshell.rs` command via
             `sudo apt install ./lshell-rs_<version>_<arch>.deb` (or `dpkg -i`).

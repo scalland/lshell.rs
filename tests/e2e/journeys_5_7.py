@@ -12,12 +12,12 @@ Three product-manager journeys, driven through real PTYs with pexpect:
 * journey 6 — hostile input session, flag-ON build: oversized lines,
   shell-metacharacter soup and unicode must never panic the shell;
   the session exits cleanly.
-* journey 7 — flag-gated delivery (G4): the **default** build (no
-  ``cutover`` feature, no ``LSHELL_CUTOVER`` env) exhibits flag-off
-  behaviour — version banner, exit 0, no restricted-shell takeover —
-  *observably*, on the default artifact itself, not just via env:
-  setting the env var cannot enable it, and the flag-ON build with the
-  env unset also stays off (both halves of the AND gate).
+* journey 7 — cut-over contract (2026-12-24, board ``cutover switch``;
+  rewritten from the original flag-gated-delivery G4 assertion): the
+  **default** build (``cutover`` is a default feature) IS the working
+  restricted shell; the stub (version banner, exit 0) only exists with
+  ``--no-default-features``; the ``LSHELL_CUTOVER`` env no longer gates
+  anything — it can neither enable the stub nor disable the shell.
 
 Runnable standalone (``python3 tests/e2e/journeys_5_7.py``; exit 0 iff
 every journey passes) and by the T8 runner
@@ -76,12 +76,14 @@ def report(journey, ok, detail=""):
 # each in its own target dir so neither clobbers target/release.
 # ----------------------------------------------------------------------
 
-def build(tag, features=None):
+def build(tag, features=None, no_default=False):
     """Build the port into target/e2e-t9/<tag>; return the binary path."""
     target_dir = os.path.join(ROOT, "target", "e2e-t9", tag)
     cmd = ["cargo", "build", "--release", "--target-dir", target_dir]
     if features:
         cmd += ["--features", features]
+    if no_default:
+        cmd += ["--no-default-features"]
     proc = subprocess.run(
         cmd, cwd=ROOT, capture_output=True, text=True, timeout=BUILD_TIMEOUT
     )
@@ -329,65 +331,78 @@ def journey_6(binary):
 
 
 # ----------------------------------------------------------------------
-# Journey 7 — flag-gated delivery (G4): default build stays flag-off.
+# Journey 7 — cut-over contract (2026-12-24, board `cutover switch`):
+# default build = working shell; stub = --no-default-features only;
+# LSHELL_CUTOVER env no longer gates anything.
 # ----------------------------------------------------------------------
 
-def run_stub(binary, home, cutover_env):
-    """Run the binary once; return (stdout, stderr, rc)."""
+def run_once(binary, home, cutover_env, config_path=None):
+    """Run the binary once; return (stdout, stderr, rc).
+
+    ``config_path``: pass ``--config`` so a real-shell build has a
+    config to read (the stub ignores argv entirely). ``exit`` on stdin
+    ends a real session cleanly; the stub never reads stdin.
+    """
     env = scrubbed_env(home, cutover=cutover_env)
+    argv = [binary]
+    if config_path:
+        argv += ["--config", config_path]
     proc = subprocess.run(
-        [binary],
+        argv,
         cwd=home,
         env=env,
-        input=b"",
+        input=b"exit\n",
         capture_output=True,
         timeout=SPAWN_TIMEOUT,
     )
     return proc.stdout, proc.stderr, proc.returncode
 
 
-def assert_flag_off(default_stdout, label, detail_out):
-    """Default-build observable behaviour: banner, exit 0, no takeover."""
-    if b"You are in a limited shell" in default_stdout:
-        return f"{label}: restricted-shell intro appeared; flag-off behaviour missing"
-    if b"lshell.rs" not in default_stdout:
-        return f"{label}: no version banner in output {default_stdout!r}"
-    if default_stdout != b"" and b":" in default_stdout and b"~$" in default_stdout:
-        return f"{label}: a shell prompt appeared {default_stdout!r}"
-    return detail_out
-
-
-def journey_7(default_binary, cutover_binary):
+def journey_7(default_binary, stub_binary):
     home = tempfile.mkdtemp(prefix="lshell-t9-j7-")
     try:
         detail = ""
+        conf = write_config(
+            home,
+            BASE_GLOBAL.format(logpath=os.path.join(home, "logs"))
+            + "allowed : ['ls']\n"
+            + "forbidden : []\n"
+            + "strict : 1\n"
+            + "warning_counter : 2\n",
+        )
 
-        # 7a. Default build, no env: version banner, exit 0, no takeover.
-        out, _err, rc = run_stub(default_binary, home, cutover_env=False)
+        # 7a. Default build IS the working restricted shell: intro
+        # banner, clean exit 0 (the `exit` line ends the session).
+        out, _err, rc = run_once(default_binary, home, cutover_env=False, config_path=conf)
         if rc != 0:
-            detail = f"7a default build (no env) exit {rc}, expected 0"
-        else:
-            detail = assert_flag_off(out, "7a", "")
+            detail = f"7a default build exit {rc}, expected 0"
+        elif b"You are in a limited shell" not in out:
+            detail = f"7a: default build did not start the shell: {out!r}"
 
-        # 7b. Default build WITH LSHELL_CUTOVER=1: still flag-off —
-        # observable behaviour on the default artifact, not just env.
+        # 7b. Stub build (--no-default-features): version banner only,
+        # exit 0, no takeover.
         if not detail:
-            out, _err, rc = run_stub(default_binary, home, cutover_env=True)
+            out, _err, rc = run_once(stub_binary, home, cutover_env=False)
             if rc != 0:
-                detail = f"7b default build (env set) exit {rc}, expected 0"
-            else:
-                detail = assert_flag_off(out, "7b", "")
+                detail = f"7b stub build exit {rc}, expected 0"
+            elif b"You are in a limited shell" in out:
+                detail = "7b: stub build started the restricted shell"
+            elif b"lshell.rs" not in out:
+                detail = f"7b: no version banner in stub output {out!r}"
 
-        # 7c. Flag-ON build with the env unset: still off (AND gate) —
-        # proves the assertion is about the build+env combination.
+        # 7c. The env can no longer enable the stub.
         if not detail:
-            out, _err, rc = run_stub(cutover_binary, home, cutover_env=False)
-            if rc != 0:
-                detail = f"7c cutover build (env unset) exit {rc}, expected 0"
-            else:
-                detail = assert_flag_off(out, "7c", "")
+            out, _err, rc = run_once(stub_binary, home, cutover_env=True)
+            if rc != 0 or b"You are in a limited shell" in out:
+                detail = "7c: LSHELL_CUTOVER=1 enabled the stub build"
 
-        report("journey-07-flag-off-state", not detail, detail)
+        # 7d. The env can no longer disable the default shell.
+        if not detail:
+            out, _err, rc = run_once(default_binary, home, cutover_env=True, config_path=conf)
+            if b"You are in a limited shell" not in out:
+                detail = "7d: LSHELL_CUTOVER=1 disabled the default shell"
+
+        report("journey-07-cutover-state", not detail, detail)
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -396,15 +411,17 @@ def journey_7(default_binary, cutover_binary):
 
 def main():
     try:
+        # Since the cut-over (2026-12-24) the default build IS the shell;
+        # the stub needs --no-default-features.
         default_binary = build("default")
-        cutover_binary = build("cutover", features="cutover")
+        stub_binary = build("stub", no_default=True)
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"FAIL build: {exc}")
         return 1
 
-    journey_5(cutover_binary)
-    journey_6(cutover_binary)
-    journey_7(default_binary, cutover_binary)
+    journey_5(default_binary)
+    journey_6(default_binary)
+    journey_7(default_binary, stub_binary)
 
     total = 4  # journey 5a/5b, 6, 7
     failed = len(FAILURES)

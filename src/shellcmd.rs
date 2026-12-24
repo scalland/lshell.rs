@@ -13,11 +13,11 @@
 //!
 //! # Wiring
 //!
-//! `main()` consults [`crate::flag::is_enabled()`]; the flag ON (compile-time
-//! `cutover` feature **and** `LSHELL_CUTOVER` set) runs [`run_main`], the
-//! interactive session below. Flag OFF (default build) keeps the phase-1
-//! stub: version banner, exit 0. Nothing here runs before the CEO's
-//! cut-over (D-T6).
+//! Cut-over (CEO decision 2026-12-24, D-T6): [`run_main`] — the interactive
+//! session below — is the default build (`cutover` is a default cargo
+//! feature). `--no-default-features` builds keep the phase-1 stub: version
+//! banner, exit 0. The former `LSHELL_CUTOVER` env requirement was dropped
+//! at cut-over.
 //!
 //! # Loop shape (upstream `cmdloop` / `onecmd` / `__getattr__`)
 //!

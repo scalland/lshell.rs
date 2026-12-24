@@ -38,18 +38,25 @@ user-facing artifact:
 
 ```sh
 mv target/release/lshell_rs target/release/lshell.rs
-./target/release/lshell.rs     # flag-off: prints "lshell.rs 0.11.1", exit 0
+./target/release/lshell.rs --config <lshell.conf>   # the restricted shell
+```
+
+On Ubuntu/Debian, the release pipeline also publishes per-arch `.deb`
+packages (`lshell-rs_<version>_<arch>.deb`, amd64 + arm64):
+
+```sh
+sudo apt install ./lshell-rs_<version>_<arch>.deb   # or: dpkg -i ...
+lshell.rs --config <lshell.conf>
 ```
 
 ## Run
 
 ```sh
-# default (flag-off) build: version banner, exit 0
-./target/release/lshell.rs
+# default build: the ported restricted shell (needs a config file)
+./target/release/lshell.rs --config <lshell.conf>
 
-# flag-on build + env flag: run the ported restricted shell
-cargo build --release --features cutover
-LSHELL_CUTOVER=1 ./target/release/lshell_rs --config <lshell.conf>
+# without a config the shell uses /etc/lshell.conf (upstream default)
+./target/release/lshell.rs
 ```
 
 The interactive shell reads a config file in the upstream lshell format
@@ -60,19 +67,19 @@ original's documentation (`orig/lshell/` after `scripts/pin_upstream.sh`,
 or the upstream README/manpage); this port emulates the same `configparser`
 semantics, so existing lshell configs work unchanged.
 
-## Flag state
+## Flag state (cut over 2026-12-24)
 
-The ported shell ships **behind a two-part cut-over flag**, off by default:
+The port originally shipped behind a two-part cut-over flag (compile-time
+`cutover` feature, default off, plus the `LSHELL_CUTOVER` env variable).
+At the CEO's cut-over decision (board `cutover switch`, 2026-12-24) the
+`cutover` feature became a **default** feature and the env requirement was
+dropped: a plain `cargo build --release` **is** the working restricted
+shell.
 
-1. a compile-time cargo feature `cutover` (default **off**); and
-2. the environment variable `LSHELL_CUTOVER` (non-empty).
-
-Both must be set for the interactive shell to run. With either missing,
-the binary prints the version banner and exits 0 — a safe default that
-cannot accidentally become a real login shell.
-
-**Cut-over is the project owner's decision**, not a code change: the
-two-slot blue/green swap runbook and cut-over checklist live in
+The kill switch is the build itself: `cargo build --release
+--no-default-features` restores the phase-1 stub behaviour (version
+banner, exit 0). A dedicated flag-removal card is scheduled
+post-stabilisation; the two-slot blue/green swap runbook lives in
 `demo/release-plan.md`.
 
 ## Parity claim scope

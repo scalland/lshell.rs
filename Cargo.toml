@@ -14,9 +14,13 @@ authors = ["lshell.rs port"]
 name = "lshell_rs"
 path = "src/main.rs"
 
-# D-T6: the port ships behind this flag, off by default, until the CEO's
-# cut-over decision. Behaviour changes gated on it stay off in default builds.
+# D-T6 cut-over (CEO decision 2026-12-24, board `cutover switch`): the
+# ported interactive shell is now the DEFAULT build — `cutover` is a
+# default feature. The former `LSHELL_CUTOVER` env requirement was
+# dropped at cut-over. Kill switch: `cargo build --no-default-features`
+# restores the phase-1 stub behaviour (banner only, exit 0).
 [features]
+default = ["cutover"]
 cutover = []
 
 # Pinned crates per D-T3 (decisions.md). The executor (P7) needs nix's

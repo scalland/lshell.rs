@@ -1,18 +1,22 @@
 //! Thin binary entry point: the user-facing artifact `lshell.rs`.
 //!
-//! D-T6 (cutover flag): the ported interactive shell (`shellcmd::run_main`)
-//! runs only when `flag::is_enabled()` — the `cutover` cargo feature AND
-//! `LSHELL_CUTOVER` set. Default builds keep the phase-1 stub behaviour:
-//! version banner, exit 0. The call site is compiled out entirely without
-//! the feature, so merging this wiring changes nothing at runtime until
-//! the CEO's cut-over.
+//! D-T6 cut-over (CEO decision 2026-12-24, board `cutover switch`): the
+//! ported interactive shell (`shellcmd::run_main`) is the default build —
+//! the `cutover` cargo feature is a *default* feature (see Cargo.toml),
+//! and the former `LSHELL_CUTOVER` env requirement was dropped. The
+//! kill switch is `cargo build --no-default-features`, which restores the
+//! phase-1 stub behaviour (version banner, exit 0) via the cfg block
+//! below; a dedicated flag-removal card is scheduled post-stabilisation.
 
 fn main() {
     #[cfg(feature = "cutover")]
-    if lshell_rs::flag::is_enabled() {
+    {
         std::process::exit(lshell_rs::shellcmd::run_main(
             std::env::args().skip(1).collect(),
         ));
     }
-    std::process::exit(lshell_rs::run());
+    #[cfg(not(feature = "cutover"))]
+    {
+        std::process::exit(lshell_rs::run());
+    }
 }

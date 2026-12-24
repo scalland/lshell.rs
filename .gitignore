@@ -5,3 +5,6 @@ orig/
 .lhistory
 # transient .deb staging dir created by the release workflow's packaging step
 deb-stage/
+
+# release-pipeline build output dir (runner-side; local simulations too)
+dist/

@@ -8,19 +8,17 @@
 #   LSHELL_E2E_FLAG   : "on"/"off" — informational; each journey file
 #                       builds the child environment itself.
 #
-# Flag precondition (T8 round-1 review, D3 / D-T6): the interactive
-# journeys (1-4 here; 5-6 when T9 lands) run against the FLAG-ON build —
-# `cargo build --release --features cutover` AND the child spawned with
-# `LSHELL_CUTOVER=1` exported (the journey files do this). The default
-# flag-off artifact only prints the version stub; interactive assertions
-# fail against it by design.
+# Cut-over precondition (2026-12-24, board `cutover switch`): the
+# DEFAULT build IS the working restricted shell (`cutover` is a default
+# cargo feature); the `LSHELL_CUTOVER` env no longer gates anything.
+# The stub (banner only, exit 0) only exists with `--no-default-features`
+# — journeys_5_7.py builds it itself (journey 7 asserts the contract).
 #
-# Ordering (T8 round-3 review): journey 7 (the flag-OFF stub journey, T9)
-# runs FIRST against the default artifact `target/release/lshell.rs`,
-# BEFORE the flag-ON build overwrites `target/release/lshell_rs`, so no
-# journey can consume an overwritten binary. The flag-ON build output is
-# used directly as `target/release/lshell_rs`; the flag-off artifact
-# `target/release/lshell.rs` is never overwritten here.
+# Ordering (T8 round-3 review): the informational default artifact
+# `target/release/lshell.rs` is built and used first; journey files that
+# need specific builds (e.g. the --no-default-features stub in journey 7)
+# build their own artifacts under target/e2e-t9/ and never consume an
+# overwritten binary.
 #
 # Usage: bash tests/e2e/run_journeys.sh   (from anywhere; Q5 command)
 set -euo pipefail
@@ -31,8 +29,9 @@ cd "$ROOT"
 DEFAULT_BIN="target/release/lshell.rs"
 FLAGON_BIN="target/release/lshell_rs"
 
-# The default (flag-off) artifact: build once via the documented build
-# step if missing (cargo cache is shared; this is a no-op when present).
+# The default artifact (the working shell since the cut-over): build once
+# via the documented build step if missing (cargo cache is shared; this
+# is a no-op when present).
 if [[ ! -x "$DEFAULT_BIN" ]]; then
     echo "== building default artifact ($DEFAULT_BIN)"
     cargo build --release
@@ -74,10 +73,11 @@ if (( ran_seven == 0 )); then
     echo "== note: no journeys_7*.py yet (T9 pending); flag-off run skipped"
 fi
 
-# 2) The flag-ON build for the remaining journeys (documented
-#    precondition above).
-echo "== building flag-ON artifact (--features cutover)"
-cargo build --release --features cutover
+# 2) The default build for the remaining journeys (post-cut-over this
+#    IS the shell; `--features cutover` is kept for explicitness and is
+#    now the default).
+echo "== building default artifact (the shell)"
+cargo build --release
 
 for f in "${journey_files[@]}"; do
     case "$(basename "$f")" in

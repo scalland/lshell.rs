@@ -115,9 +115,28 @@ proptest! {
             Ok(ast) => {
                 prop_assert!(!ast.segments.is_empty(), "Ok must carry ≥1 segment");
                 for seg in &ast.segments {
-                    prop_assert!(!seg.command.tokens.is_empty(), "segment must have words");
-                    let _ = seg.command.name();
-                    let _ = seg.command.args();
+                    if seg.command.tokens.is_empty() {
+                        // Comment-only shells ("#" lines): both the port
+                        // (shlex crate) and the pinned original (Python
+                        // shlex.split's default commenters) strip '#'
+                        // comments, and the cmdloop silently ignores the
+                        // emptied line (verified side-by-side against the
+                        // original). Well-formed here means: no redirect
+                        // and no background marker riding along.
+                        prop_assert!(
+                            seg.command.redirect.is_none(),
+                            "wordless segment must not carry a redirect for {:?}",
+                            input
+                        );
+                        prop_assert!(
+                            !seg.command.background,
+                            "wordless segment must not be backgrounded for {:?}",
+                            input
+                        );
+                    } else {
+                        let _ = seg.command.name();
+                        let _ = seg.command.args();
+                    }
                 }
                 // validate() is total over the produced AST.
                 let _ = ast.validate();

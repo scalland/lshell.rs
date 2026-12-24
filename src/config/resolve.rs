@@ -1128,10 +1128,14 @@ mod tests {
     /// Unique, unpredictable dir under the gitignored target dir (semgrep
     /// temp-dir rule): never a fixed name in the shared /tmp.
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join("test-tmp")
+        // Rooted at the system temp dir, NOT the process cwd: other test
+        // modules chdir the process-wide cwd (builtins' cd tests, under
+        // their CWD_LOCK, which does not serialise against this module),
+        // and a cwd read here mid-chdir raced — the documented flake
+        // (Q2: all_expansion_with_fixed_path; later path_appends_home_path).
+        // /tmp is unique per test via the pid+nanos name below.
+        let dir = std::env::temp_dir()
+            .join("lshell-p5-test-tmp")
             .join(format!(
                 "lshell-p5-{}-{}-{}",
                 name,
