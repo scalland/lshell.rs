@@ -55,7 +55,9 @@ lshell.rs --config <lshell.conf>
 # default build: the ported restricted shell (needs a config file)
 ./target/release/lshell.rs --config <lshell.conf>
 
-# without a config the shell uses /etc/lshell.conf (upstream default)
+# without --config the shell searches /etc/lshell/lshell.conf, then
+# /etc/lshell.rs/lshell.conf (port default chain; upstream's single
+# /etc/lshell.conf is deliberately not consulted)
 ./target/release/lshell.rs
 ```
 

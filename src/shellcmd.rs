@@ -86,7 +86,22 @@ pub const INTRO: &str =
 const HISTORY_FILE: &str = ".lhistory";
 
 /// Upstream default config path (`variables.configfile`, Linux system-wide).
-const DEFAULT_CONFIG: &str = "/etc/lshell.conf";
+/// Default-config search chain (CEO request, 2026-12-24): the port looks
+/// for `/etc/lshell/lshell.conf` first, then `/etc/lshell.rs/lshell.conf`.
+/// Upstream's single `/etc/lshell.conf` is deliberately not consulted —
+/// this is a port-side default, not a parity item. When neither exists the
+/// primary path is reported in the missing-config error.
+const DEFAULT_CONFIG: &str = "/etc/lshell/lshell.conf";
+const DEFAULT_CONFIG_FALLBACK: &str = "/etc/lshell.rs/lshell.conf";
+
+/// The first existing candidate of the default-config search chain;
+/// `None` when none exists (the caller then reports the primary).
+fn first_existing(candidates: &[&'static str]) -> Option<&'static str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|p| std::path::Path::new(p).exists())
+}
 
 /// Upstream `_SHELL_BUILTINS` membership (resolve.rs mirrors the list):
 /// `_command_exists` accepts these without a PATH scan.
@@ -177,7 +192,8 @@ const CLI_PARAMS: [&str; 47] = [
 /// exit codes (`-h`/`--help` -> 0, missing config -> 1).
 const USAGE: &str = concat!(
     "Usage: lshell.rs [OPTIONS]\n",
-    "  --config <file>   : Config file location (default /etc/lshell.conf)\n",
+    "  --config <file>   : Config file location (default /etc/lshell/lshell.conf,\n",
+    "                      then /etc/lshell.rs/lshell.conf)\n",
     "  --<param> <value> : where <param> is *any* config file parameter\n",
     "  --security_audit_json=<0|1> : Emit structured JSON/ECS security audit events\n",
     "  -h, --help        : Show this help message\n",
@@ -1987,7 +2003,11 @@ pub fn run_main(args: Vec<String>) -> i32 {
         Some(c) => builtins::py_realpath(Path::new(c))
             .to_string_lossy()
             .into_owned(),
-        None => DEFAULT_CONFIG.to_string(),
+        // Default search chain: /etc/lshell/lshell.conf, then
+        // /etc/lshell.rs/lshell.conf (CEO request, 2026-12-24).
+        None => first_existing(&[DEFAULT_CONFIG, DEFAULT_CONFIG_FALLBACK])
+            .unwrap_or(DEFAULT_CONFIG)
+            .to_string(),
     };
 
     // Upstream `check_config_file_exists`: a missing config file is the
@@ -2253,6 +2273,26 @@ mod tests {
             cli.overrides,
             vec![("warning_counter".to_string(), "1".to_string())]
         );
+    }
+
+    /// The default-config search chain: first existing candidate wins;
+    /// order matters; all-missing -> None (the caller reports the
+    /// primary path in the missing-config error).
+    #[test]
+    fn default_config_search_chain() {
+        // /etc and /tmp exist on every test machine; these paths are
+        // never absent in a meaningful sense — the point is the ORDER.
+        assert_eq!(first_existing(&["/nonexistent-a", "/etc"]), Some("/etc"));
+        assert_eq!(first_existing(&["/etc", "/nonexistent-b"]), Some("/etc"));
+        assert_eq!(first_existing(&["/nonexistent-c", "/nonexistent-d"]), None);
+        // The real constants chain: primary wins when it exists (this
+        // machine may or may not have it — assert conditionally).
+        if std::path::Path::new(DEFAULT_CONFIG).exists() {
+            assert_eq!(
+                first_existing(&[DEFAULT_CONFIG, DEFAULT_CONFIG_FALLBACK]),
+                Some(DEFAULT_CONFIG)
+            );
+        }
     }
 
     /// run_main: an unknown option is the upstream getopt error —
