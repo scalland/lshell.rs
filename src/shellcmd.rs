@@ -109,7 +109,66 @@ struct Cli {
     overrides: Vec<(String, String)>,
     help: bool,
     version: bool,
+    /// An option upstream's getopt would reject (`GetoptError` ->
+    /// "lshell: missing or unknown argument(s)" + usage, exit 1):
+    /// unknown long/short options, or a `value`-taking option given
+    /// without one.
+    unknown: bool,
 }
+
+/// Upstream `variables.configparams` long-option names (pinned 0.11.1,
+/// 47 entries). getopt validates every `--<name>` against this list;
+/// anything else is an error. `config`/`help`/`version`/`log` are listed
+/// for fidelity even though parse_cli special-cases their forms.
+const CLI_PARAMS: [&str; 47] = [
+    "config",
+    "help",
+    "version",
+    "quiet",
+    "log",
+    "logpath",
+    "loglevel",
+    "logfilename",
+    "syslogname",
+    "allowed",
+    "allowed_file_extensions",
+    "forbidden",
+    "sudo_commands",
+    "warning_counter",
+    "aliases",
+    "messages",
+    "intro",
+    "prompt",
+    "prompt_short",
+    "timer",
+    "path",
+    "home_path",
+    "env_path",
+    "allowed_cmd_path",
+    "env_vars",
+    "env_vars_files",
+    "scp",
+    "scp_upload",
+    "scp_download",
+    "sftp",
+    "overssh",
+    "strict",
+    "scpforce",
+    "history_size",
+    "history_file",
+    "path_noexec",
+    "umask",
+    "allowed_shell_escape",
+    "winscp",
+    "disable_exit",
+    "policy_commands",
+    "include_dir",
+    "security_audit_json",
+    "max_sessions_per_user",
+    "max_background_jobs",
+    "command_timeout",
+    "max_processes",
+];
 
 /// Upstream `variables.USAGE`, main block only: the `policy-show`,
 /// `setup-system` and `harden-init` subcommand blocks are excluded scope
@@ -125,36 +184,103 @@ const USAGE: &str = concat!(
     "  --version         : Show version\n",
 );
 
-/// Parse `--config <file>`, `--<key> <value>` pairs, and the help/version
-/// flags. Upstream's getopt handles `-h`/`--help`/`--version` here, before
-/// the config file is touched (checkconfig.py `getoptions`); the subcommand
-/// forms (`policy-show` etc.) are excluded scope and stay ignored.
+/// Parse the CLI surface upstream's `getopt.getopt(arguments, "hc:",
+/// variables.configparams)` accepts (checkconfig.py `getoptions`), before
+/// the config file is touched:
+///
+/// * `--config <file>` / `--config=<file>` (value realpath'd by the
+///   caller, upstream `os.path.realpath`);
+/// * `--log <path>` / `--log=<path>` — upstream maps this to **logpath**
+///   (`conf["logpath"] = os.path.realpath(value)`), not to a `log` key;
+/// * `--<param> <value>` and `--<param>=<value>` for any name in
+///   `CLI_PARAMS` (upstream getopt's `configparams` long options);
+/// * `-h`/`--help`, `--version`;
+/// * `-c <value>` — the ssh command mode: excluded scope (not ported),
+///   the flag and its value are skipped so nothing downstream misreads
+///   them;
+/// * everything else sets `unknown` (upstream `GetoptError` -> "lshell:
+///   missing or unknown argument(s)" + usage, exit 1), including
+///   value-taking options given without a value and unknown short
+///   options. `--` ends option parsing (getopt semantics; the positional
+///   `.lsh` script-mode arg is a recorded gap and stays ignored).
+///
+/// The subcommand forms (`policy-show` etc.) are excluded scope; they
+/// arrive as positionals and are ignored here, as upstream's getopt
+/// leaves them in `args` for the excluded modes to consume.
 fn parse_cli(args: &[String]) -> Cli {
     let mut cli = Cli::default();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
         if let Some(rest) = arg.strip_prefix("--config=") {
             cli.configfile = Some(rest.to_string());
         } else if arg == "--config" {
-            if let Some(next) = args.get(i + 1) {
-                cli.configfile = Some(next.clone());
-                i += 1;
+            match args.get(i + 1) {
+                Some(next) => {
+                    cli.configfile = Some(next.clone());
+                    i += 1;
+                }
+                // getopt "config=" requires a value.
+                None => cli.unknown = true,
             }
         } else if arg == "-h" || arg == "--help" {
             cli.help = true;
         } else if arg == "--version" {
             cli.version = true;
-        } else if let Some(key) = arg.strip_prefix("--") {
-            // `--<key> <value>`: the override pair (upstream conf params).
-            if let Some(next) = args.get(i + 1) {
+        } else if let Some(rest) = arg.strip_prefix("--log=") {
+            // upstream: conf["logpath"] = os.path.realpath(value)
+            cli.overrides.push((
+                "logpath".to_string(),
+                builtins::py_realpath(Path::new(rest))
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+        } else if arg == "--log" {
+            match args.get(i + 1) {
+                Some(next) if !next.starts_with('-') => {
+                    cli.overrides.push((
+                        "logpath".to_string(),
+                        builtins::py_realpath(Path::new(next))
+                            .to_string_lossy()
+                            .into_owned(),
+                    ));
+                    i += 1;
+                }
+                _ => cli.unknown = true,
+            }
+        } else if let Some(rest) = arg.strip_prefix("--") {
+            // `--<key>[=<value>]` or `--<key> <value>`: validated against
+            // the upstream configparams list; unknown names are errors.
+            let (key, inline) = match rest.split_once('=') {
+                Some((k, v)) => (k.to_lowercase(), Some(v.to_string())),
+                None => (rest.to_lowercase(), None),
+            };
+            if !CLI_PARAMS.contains(&key.as_str()) {
+                cli.unknown = true;
+            } else if let Some(v) = inline {
+                cli.overrides.push((key, v));
+            } else if let Some(next) = args.get(i + 1) {
                 if !next.starts_with('-') {
-                    cli.overrides.push((key.to_lowercase(), next.clone()));
+                    cli.overrides.push((key, next.clone()));
                     i += 1;
                     continue;
                 }
+                // getopt "param=" requires a value.
+                cli.unknown = true;
+            } else {
+                cli.unknown = true;
             }
-            cli.overrides.push((key.to_lowercase(), String::new()));
+        } else if arg == "-c" {
+            // ssh command mode: excluded scope (not ported). Skip the
+            // flag and its value; upstream would set conf["ssh"].
+            i += 2;
+            continue;
+        } else if arg.starts_with('-') {
+            // unknown short option (upstream getopt shortopts are "hc:")
+            cli.unknown = true;
         }
         i += 1;
     }
@@ -1833,6 +1959,15 @@ fn missing_executable(executable: &str) -> Option<String> {
 /// exit code. Upstream `cli.main` + `ShellCmd.cmdloop` end-to-end.
 pub fn run_main(args: Vec<String>) -> i32 {
     let cli = parse_cli(&args);
+    // Upstream getopt raises during parsing — before -h/--help is even
+    // looked at — so an unknown option wins over help: "lshell: missing
+    // or unknown argument(s)" + usage, exit 1 (checkconfig.py
+    // `getoptions` GetoptError branch; `utils.usage()` default exit 1).
+    if cli.unknown {
+        eprintln!("lshell: missing or unknown argument(s)");
+        eprint!("{USAGE}");
+        return 1;
+    }
     // Upstream `CheckConfig.getoptions` handles -h/--help/--version
     // before the config file is touched: usage (or version) on stderr,
     // exit 0. The config is never read for these flags.
@@ -1846,10 +1981,14 @@ pub fn run_main(args: Vec<String>) -> i32 {
         eprintln!("lshell.rs {} - Limited Shell", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let configfile = cli
-        .configfile
-        .clone()
-        .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
+    // Upstream realpaths the CLI config value (`conf["configfile"] =
+    // os.path.realpath(value)`); the default is already absolute.
+    let configfile = match &cli.configfile {
+        Some(c) => builtins::py_realpath(Path::new(c))
+            .to_string_lossy()
+            .into_owned(),
+        None => DEFAULT_CONFIG.to_string(),
+    };
 
     // Upstream `check_config_file_exists`: a missing config file is the
     // exact message + usage, exit 1 — not a raw IO error.
@@ -2047,6 +2186,92 @@ mod tests {
         );
     }
 
+    /// `--log <path>` / `--log=<path>` map to the **logpath** override
+    /// (upstream `conf["logpath"] = os.path.realpath(value)`), not to a
+    /// `log` key nothing reads.
+    #[test]
+    fn cli_log_maps_to_logpath() {
+        let args: Vec<String> = ["--log", "/tmp/lshell-x"].iter().map(|s| s.to_string()).collect();
+        let cli = parse_cli(&args);
+        assert!(!cli.unknown);
+        assert_eq!(
+            cli.overrides,
+            vec![("logpath".to_string(), "/tmp/lshell-x".to_string())]
+        );
+
+        let args: Vec<String> = ["--log=/tmp/lshell-y"].iter().map(|s| s.to_string()).collect();
+        let cli = parse_cli(&args);
+        assert!(!cli.unknown);
+        assert_eq!(
+            cli.overrides,
+            vec![("logpath".to_string(), "/tmp/lshell-y".to_string())]
+        );
+
+        // `--log` without a value is a getopt error upstream.
+        let args: Vec<String> = ["--log".to_string()].into_iter().collect();
+        assert!(parse_cli(&args).unknown, "--log needs a value");
+    }
+
+    /// `--<param>=<value>` sugar works for every configparam (upstream
+    /// getopt long options), and unknown names are getopt errors.
+    #[test]
+    fn cli_param_equals_sugar_and_unknown_rejection() {
+        let args: Vec<String> =
+            ["--warning_counter=1"].iter().map(|s| s.to_string()).collect();
+        let cli = parse_cli(&args);
+        assert!(!cli.unknown);
+        assert_eq!(
+            cli.overrides,
+            vec![("warning_counter".to_string(), "1".to_string())]
+        );
+
+        // unknown long option
+        let args: Vec<String> = ["--bogus", "1"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_cli(&args).unknown, "--bogus must be rejected");
+
+        // unknown short option
+        let args: Vec<String> = ["-x"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_cli(&args).unknown, "-x must be rejected");
+
+        // value-taking option without a value
+        let args: Vec<String> = ["--warning_counter"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_cli(&args).unknown, "--warning_counter needs a value");
+
+        // -c (ssh mode, excluded scope): flag + value skipped, no error
+        let args: Vec<String> =
+            ["-c", "rm -rf /", "--config", "/tmp/x.conf"].iter().map(|s| s.to_string()).collect();
+        let cli = parse_cli(&args);
+        assert!(!cli.unknown, "-c is excluded scope, not an error");
+        assert_eq!(cli.configfile.as_deref(), Some("/tmp/x.conf"));
+
+        // `--` ends option parsing (getopt semantics)
+        let args: Vec<String> =
+            ["--warning_counter", "1", "--", "--bogus"].iter().map(|s| s.to_string()).collect();
+        let cli = parse_cli(&args);
+        assert!(!cli.unknown, "args after -- are positional, not options");
+        assert_eq!(
+            cli.overrides,
+            vec![("warning_counter".to_string(), "1".to_string())]
+        );
+    }
+
+    /// run_main: an unknown option is the upstream getopt error —
+    /// "missing or unknown argument(s)", exit 1 — and it wins over -h
+    /// (getopt raises during parsing, before help is looked at).
+    #[test]
+    fn run_main_rejects_unknown_arguments() {
+        assert_eq!(
+            run_main(vec!["--bogus".to_string()]),
+            1,
+            "unknown long option must exit 1"
+        );
+        assert_eq!(
+            run_main(vec!["-h".to_string(), "--bogus".to_string()]),
+            1,
+            "unknown option must win over -h"
+        );
+    }
+
     /// Effective scalar precedence: [default] < [user] < CLI override.
     #[test]
     fn effective_scalar_precedence() {
@@ -2069,6 +2294,7 @@ mod tests {
             overrides: vec![("warning_counter".to_string(), "1".to_string())],
             help: false,
             version: false,
+            unknown: false,
         };
         assert_eq!(
             effective_scalar(&raw, "amy", &cli, "warning_counter").as_deref(),
